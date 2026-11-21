@@ -55,6 +55,179 @@ function producto_tiene_foto($codigo, $foto) {
 define('MANAGER_MARCAS', ['TRAVEL BLUE', 'ANOMEO', 'SLOOTH']);
 define('MANAGER_LISTA_MAYORISTA', 11); // "Travel Blue S"
 define('MANAGER_LISTA_PVP', 1);        // "Público General" (Mauricio dijo "Público" — es la única lista con ese nombre base)
+// Mobiliario de punto de venta / conceptos de facturación: no son artículos para vender, nunca entran al catálogo
+// (mismo criterio que ya usa el sync minorista, WOO_RUBROS_EXCLUIDOS) — decidido el 21/11/2026.
+define('MAYORISTA_RUBROS_EXCLUIDOS', ['EXHIBIDORES', 'CONCEPTOS']);
+
+// ── Fuente del sync: Odoo (por defecto) o Manager ───────────────────────────
+// Manager se va a dejar de usar (decisión de Mauricio 04/11/2026): el catálogo
+// pasa a leer de Odoo, que ya recibe todo de Manager cada 5 min. Las credenciales
+// van en db.php (ODOO_BASE_URL / ODOO_API_KEY), nunca en el repo; en Docker
+// local llegan por variables de entorno.
+if (!defined('ODOO_BASE_URL')) define('ODOO_BASE_URL', getenv('ODOO_BASE_URL') ?: '');
+if (!defined('ODOO_API_KEY'))  define('ODOO_API_KEY',  getenv('ODOO_API_KEY')  ?: '');
+// Listas de precios de Odoo (verificado 21/11/2026 contra los 200 productos del catálogo, 200/200):
+//  - precio mayorista = lista 10 "Travel Blue" (con IVA incluido). La 11 "Travel Blue S" es la misma sin IVA.
+//  - PVP = lista 5 "Predeterminado" (Público General, SIN IVA) x 1,21 — así lo mostraba el catálogo con Manager.
+define('ODOO_LISTA_MAYORISTA', 10);
+define('ODOO_LISTA_MAYORISTA_SIN_IVA', 11);
+define('ODOO_LISTA_PVP', 5);
+define('ODOO_IVA', 1.21);
+
+function odoo_configurado() {
+    return ODOO_BASE_URL !== '' && ODOO_API_KEY !== '';
+}
+
+// Devuelve ['fuente' => 'odoo'|'manager', 'token' => token de Manager o null].
+// Si nadie eligió fuente todavía (no hay fila en config) se usa Odoo cuando está
+// configurado y Manager si no, para no romper un deploy hecho antes de cargar la
+// clave. Si se eligió Odoo explícitamente y falta la clave, falla fuerte (no
+// cambia de fuente en silencio).
+function sync_contexto($db) {
+    $row = $db->query("SELECT valor FROM config WHERE clave='sync_fuente'")->fetch_assoc();
+    $pedida = $row ? $row['valor'] : null;
+    if ($pedida === null) $pedida = odoo_configurado() ? 'odoo' : 'manager';
+    if ($pedida === 'odoo') {
+        if (!odoo_configurado()) throw new Exception('La fuente es Odoo pero faltan ODOO_BASE_URL / ODOO_API_KEY en db.php. Cargalas o cambiá la fuente a Manager en Configuración.');
+        return ['fuente' => 'odoo', 'token' => null];
+    }
+    return ['fuente' => 'manager', 'token' => manager_login()];
+}
+
+function odoo_call($model, $method, $body) {
+    $base = rtrim(ODOO_BASE_URL, '/');
+    if (substr($base, -7) !== '/json/2') $base .= '/json/2';
+    $ch = curl_init("$base/$model/$method");
+    curl_setopt($ch, CURLOPT_RETURNTRANSFER, true);
+    curl_setopt($ch, CURLOPT_POST, true);
+    curl_setopt($ch, CURLOPT_HTTPHEADER, ['Authorization: bearer ' . ODOO_API_KEY, 'Content-Type: application/json', 'User-Agent: travelblue-catalogo-sync']);
+    curl_setopt($ch, CURLOPT_POSTFIELDS, json_encode($body, JSON_UNESCAPED_UNICODE));
+    curl_setopt($ch, CURLOPT_CONNECTTIMEOUT, 10);
+    curl_setopt($ch, CURLOPT_TIMEOUT, 60);
+    $resp = curl_exec($ch);
+    $err = curl_error($ch);
+    $code = curl_getinfo($ch, CURLINFO_HTTP_CODE);
+    curl_close($ch);
+    if ($err) throw new Exception("Odoo $model/$method falló: $err");
+    $data = json_decode($resp, true);
+    if ($code !== 200) {
+        $msg = is_array($data) ? ($data['message'] ?? $data['name'] ?? '') : '';
+        if ($code === 401 || $code === 403) $msg = 'clave de API inválida, vencida o sin permisos' . ($msg ? " ($msg)" : '');
+        throw new Exception("Odoo $model/$method HTTP $code: $msg");
+    }
+    return $data;
+}
+
+// Marca de un producto de Odoo: gana x_marca si está cargada (y entonces solo
+// cuenta si es una de las 3); si está vacía, se deduce del nombre (en Manager
+// el nombre termina con la marca; hoy x_marca queda vacía en muchos AGOTADOS).
+function odoo_marca_de($t) {
+    $x = strtoupper(trim((string)($t['x_marca'] ?? '')));
+    if ($x !== '') return in_array($x, MANAGER_MARCAS, true) ? $x : null;
+    $name = strtoupper((string)($t['name'] ?? ''));
+    $mejor = null; $pos = -1;
+    foreach (MANAGER_MARCAS as $m) {
+        $p = strripos($name, $m);
+        if ($p !== false && $p > $pos) { $pos = $p; $mejor = $m; }
+    }
+    return $mejor;
+}
+
+// Trae de Odoo, UNA vez por corrida, todos los productos de las 3 marcas con
+// sus precios, ya agrupados por marca y con la misma forma que devuelve
+// manager_fetch_marca(). Solo lectura. Productos sin ningún precio mayorista
+// se omiten (nunca se pisa un precio con vacío).
+function odoo_fetch_todo() {
+    static $cache = null, $falla = null;
+    if ($cache !== null) return $cache;
+    if ($falla !== null) throw new Exception($falla);
+    try {
+        $cond = [];
+        foreach (MANAGER_MARCAS as $m) { $cond[] = ['x_marca', '=ilike', $m]; $cond[] = ['name', 'ilike', $m]; }
+        $dominio = array_merge(array_fill(0, count($cond) - 1, '|'), $cond);
+        $tmpls = odoo_call('product.template', 'search_read', [
+            'domain' => $dominio,
+            'fields' => ['default_code', 'name', 'categ_id', 'x_marca', 'is_published', 'barcode'],
+        ]);
+
+        $porId = [];
+        foreach ($tmpls as $t) {
+            $codigo = trim((string)($t['default_code'] ?? ''));
+            if ($codigo === '' || odoo_marca_de($t) === null) continue;
+            $porId[$t['id']] = $t;
+        }
+
+        $precios = [];
+        if ($porId) {
+            $items = odoo_call('product.pricelist.item', 'search_read', [
+                'domain' => [['product_tmpl_id', 'in', array_keys($porId)],
+                             ['pricelist_id', 'in', [ODOO_LISTA_MAYORISTA, ODOO_LISTA_MAYORISTA_SIN_IVA, ODOO_LISTA_PVP]],
+                             ['applied_on', '=', '1_product']],
+                'fields' => ['product_tmpl_id', 'pricelist_id', 'fixed_price'],
+            ]);
+            foreach ($items as $it) {
+                $precios[$it['product_tmpl_id'][0]][$it['pricelist_id'][0]] = floatval($it['fixed_price']);
+            }
+        }
+
+        $resultado = array_fill_keys(MANAGER_MARCAS, []);
+        $omitidos = array_fill_keys(MANAGER_MARCAS, 0);
+        foreach ($porId as $id => $t) {
+            $marca = odoo_marca_de($t);
+            $pl = $precios[$id] ?? [];
+            $may = $pl[ODOO_LISTA_MAYORISTA] ?? (isset($pl[ODOO_LISTA_MAYORISTA_SIN_IVA]) ? round($pl[ODOO_LISTA_MAYORISTA_SIN_IVA] * ODOO_IVA, 2) : null);
+            if ($may === null) { $omitidos[$marca]++; continue; }
+            $categ = trim((string)($t['categ_id'][1] ?? ''));
+            $partes = explode(' / ', $categ);
+            $rubro = trim(end($partes));
+            $resultado[$marca][] = [
+                'codigo' => trim($t['default_code']),
+                'descripcion' => manager_limpiar_descripcion($t['name'] ?? '', $marca),
+                'categoria' => manager_categoria($marca, $rubro),
+                'estado' => !empty($t['is_published']) ? 'DISPONIBLE' : 'AGOTADO',
+                'codigo_barras' => trim((string)($t['barcode'] ?? '')) ?: null,
+                'marca_manager' => $marca,
+                'rubro_manager' => $rubro,
+                'precio_mayorista' => round($may, 2),
+                'pvp' => isset($pl[ODOO_LISTA_PVP]) ? round($pl[ODOO_LISTA_PVP] * ODOO_IVA, 2) : null,
+            ];
+        }
+        $cache = ['items' => $resultado, 'omitidos' => $omitidos];
+        return $cache;
+    } catch (Exception $e) {
+        $falla = $e->getMessage();
+        throw $e;
+    }
+}
+
+function odoo_fetch_marca($marca) {
+    $todo = odoo_fetch_todo();
+    return $todo['items'][$marca] ?? [];
+}
+
+// Foto de un producto NUEVO desde Odoo (image_1920). null si no tiene o falla.
+function odoo_fetch_foto($codigo) {
+    try {
+        $r = odoo_call('product.template', 'search_read', [
+            'domain' => [['default_code', '=', $codigo]],
+            'fields' => ['image_1920'],
+            'limit' => 1,
+        ]);
+        $b64 = $r[0]['image_1920'] ?? false;
+        if (!$b64) return null;
+        return foto_guardar_desde_binario(base64_decode($b64), $codigo);
+    } catch (Exception $e) {
+        return null;
+    }
+}
+
+function sync_fetch_marca($ctx, $marca) {
+    return $ctx['fuente'] === 'odoo' ? odoo_fetch_marca($marca) : manager_fetch_marca($ctx['token'], $marca);
+}
+
+function sync_fetch_foto($ctx, $codigo) {
+    return $ctx['fuente'] === 'odoo' ? odoo_fetch_foto($codigo) : manager_fetch_foto($ctx['token'], $codigo);
+}
 
 function manager_login() {
     $ch = curl_init(MANAGER_API_URL . '/Api/Login/LoginUsuarioEmpresa');
@@ -163,30 +336,35 @@ function manager_fetch_foto($token, $codigo) {
         $imgData = manager_call_raw($token, '/Api/Image/GetImage', ['ImageFullPath' => $principal['PasoImagen']]);
         if (empty($imgData['ImageContent'])) return null;
 
-        $binario = base64_decode($imgData['ImageContent']);
-        $src = @imagecreatefromstring($binario);
-        if (!$src) return null;
-
-        $ow = imagesx($src); $oh = imagesy($src);
-        $ratio = min(800 / $ow, 800 / $oh);
-        $nw = intval($ow * $ratio); $nh = intval($oh * $ratio);
-        $ox = intval((800 - $nw) / 2); $oy = intval((800 - $nh) / 2);
-        $dst = imagecreatetruecolor(800, 800);
-        $white = imagecolorallocate($dst, 255, 255, 255);
-        imagefill($dst, 0, 0, $white);
-        imagecopyresampled($dst, $src, $ox, $oy, 0, 0, $nw, $nh, $ow, $oh);
-
-        $filename = preg_replace('/[^a-zA-Z0-9_\-\.]/', '_', $codigo) . '.jpeg';
-        $dir = __DIR__ . '/imgs/';
-        if (!is_dir($dir)) mkdir($dir, 0755, true);
-        $guardado = imagejpeg($dst, $dir . $filename, 85);
-        imagedestroy($src);
-        imagedestroy($dst);
-
-        return $guardado ? 'imgs/' . $filename : null;
+        return foto_guardar_desde_binario(base64_decode($imgData['ImageContent']), $codigo);
     } catch (Exception $e) {
         return null;
     }
+}
+
+// Mismo pipeline que upload.php (800x800, fondo blanco, JPEG 85%) → imgs/<codigo>.jpeg.
+// Compartido por las dos fuentes (Manager y Odoo). Devuelve la ruta relativa o null.
+function foto_guardar_desde_binario($binario, $codigo) {
+    $src = @imagecreatefromstring($binario);
+    if (!$src) return null;
+
+    $ow = imagesx($src); $oh = imagesy($src);
+    $ratio = min(800 / $ow, 800 / $oh);
+    $nw = intval($ow * $ratio); $nh = intval($oh * $ratio);
+    $ox = intval((800 - $nw) / 2); $oy = intval((800 - $nh) / 2);
+    $dst = imagecreatetruecolor(800, 800);
+    $white = imagecolorallocate($dst, 255, 255, 255);
+    imagefill($dst, 0, 0, $white);
+    imagecopyresampled($dst, $src, $ox, $oy, 0, 0, $nw, $nh, $ow, $oh);
+
+    $filename = preg_replace('/[^a-zA-Z0-9_\-\.]/', '_', $codigo) . '.jpeg';
+    $dir = __DIR__ . '/imgs/';
+    if (!is_dir($dir)) mkdir($dir, 0755, true);
+    $guardado = imagejpeg($dst, $dir . $filename, 85);
+    imagedestroy($src);
+    imagedestroy($dst);
+
+    return $guardado ? 'imgs/' . $filename : null;
 }
 
 function manager_fetch_marca($token, $marca) {
@@ -244,23 +422,29 @@ function manager_fetch_marca($token, $marca) {
 // Compara los artículos ya transformados de las 3 marcas contra la tabla
 // productos (por código) y arma el diff, sin escribir nada. $porMarca sale
 // con ok/error por marca para no perder fallas parciales en silencio.
-function manager_sync_diff($db, $token) {
+function manager_sync_diff($db, $ctx) {
     $porMarca = [];
     $actualiza = [];
     $nuevos = [];
     $sinCambios = [];
+    // Códigos que se borraron o rechazaron a mano: el sync no los vuelve a crear
+    $descartados = [];
+    $rd = $db->query("SELECT codigo FROM sync_descartados");
+    if ($rd) while ($d = $rd->fetch_assoc()) $descartados[$d['codigo']] = true;
     foreach (MANAGER_MARCAS as $marca) {
         try {
-            $items = manager_fetch_marca($token, $marca);
-            $porMarca[$marca] = ['ok' => true, 'mensaje' => null, 'cantidad' => count($items)];
+            $items = sync_fetch_marca($ctx, $marca);
+            $omitidos = $ctx['fuente'] === 'odoo' ? (odoo_fetch_todo()['omitidos'][$marca] ?? 0) : 0;
+            $porMarca[$marca] = ['ok' => true, 'mensaje' => $omitidos ? "$omitidos producto(s) sin precio en Odoo, omitidos" : null, 'cantidad' => count($items)];
             foreach ($items as $it) {
+                if (in_array(strtoupper(trim($it['rubro_manager'] ?? '')), MAYORISTA_RUBROS_EXCLUIDOS, true)) continue;
                 $chk = $db->prepare("SELECT id,descripcion,categoria,precio_mayorista,pvp,estado,codigo_barras FROM productos WHERE codigo=?");
                 $chk->bind_param('s', $it['codigo']);
                 $chk->execute();
                 $existing = $chk->get_result()->fetch_assoc();
                 if ($existing) {
-                    $cambia = round(floatval($existing['precio_mayorista']), 2) !== $it['precio_mayorista']
-                        || round(floatval($existing['pvp']), 2) !== $it['pvp']
+                    $cambia = round(floatval($existing['precio_mayorista']), 2) !== round(floatval($it['precio_mayorista']), 2)
+                        || round(floatval($existing['pvp']), 2) !== round(floatval($it['pvp']), 2)
                         || $existing['estado'] !== $it['estado']
                         || trim($existing['descripcion']) !== $it['descripcion']
                         || trim($existing['categoria']) !== $it['categoria'];
@@ -278,7 +462,7 @@ function manager_sync_diff($db, $token) {
                     } else {
                         $sinCambios[] = array_merge($it, ['id' => $existing['id']]);
                     }
-                } else {
+                } elseif (!isset($descartados[$it['codigo']])) {
                     $nuevos[] = $it;
                 }
             }
@@ -292,8 +476,16 @@ function manager_sync_diff($db, $token) {
 // Aplica un diff ya calculado. $modo determina qué pasa con los productos
 // nuevos: 'automatico' los crea directo, 'semiautomatico'/'manual' los deja
 // en manager_sync_pendientes para aprobación.
-function manager_sync_aplicar($db, $diff, $modo, $runId, $token) {
+function manager_sync_aplicar($db, $diff, $modo, $runId, $ctx) {
     $actualizados = 0; $nuevosCreados = 0; $nuevosPendientes = 0;
+
+    // Fuera del modo manual (donde el admin eligió a mano en el preview) los productos nuevos
+    // que NO están publicados/disponibles no se crean solos (decidido el 21/11/2026).
+    if ($modo !== 'manual') {
+        $diff['nuevos'] = array_values(array_filter($diff['nuevos'], function ($it) {
+            return $it['estado'] === 'DISPONIBLE';
+        }));
+    }
 
     foreach ($diff['actualiza'] as $it) {
         $prevStmt = $db->prepare("SELECT codigo,descripcion,categoria,precio_mayorista,pvp,estado,codigo_barras,mostrar,multiplo FROM productos WHERE id=?");
@@ -324,7 +516,7 @@ function manager_sync_aplicar($db, $diff, $modo, $runId, $token) {
             $snap->bind_param('ss', $runId, $it['codigo']);
             $snap->execute();
 
-            $foto = manager_fetch_foto($token, $it['codigo']);
+            $foto = sync_fetch_foto($ctx, $it['codigo']);
             $o = 0; $multiplo = 1;
             $stmt = $db->prepare("INSERT INTO productos (codigo,descripcion,categoria,precio_mayorista,pvp,estado,orden,multiplo,codigo_barras,foto) VALUES (?,?,?,?,?,?,?,?,?,?)");
             $stmt->bind_param('sssddsiiss', $it['codigo'], $it['descripcion'], $it['categoria'], $it['precio_mayorista'], $it['pvp'], $it['estado'], $o, $multiplo, $it['codigo_barras'], $foto);
@@ -346,6 +538,12 @@ function manager_sync_aplicar($db, $diff, $modo, $runId, $token) {
         $log->bind_param('ssisii', $runId, $marca, $ok, $r['mensaje'], $actualizaMarca, $nuevosMarca);
         $log->execute();
     }
+
+    // Qué fuente se usó en la última corrida (se muestra en Configuración → Sincronización)
+    $fuenteUsada = $ctx['fuente'];
+    $cf = $db->prepare("INSERT INTO config (clave, valor) VALUES ('manager_sync_fuente_ultima', ?) ON DUPLICATE KEY UPDATE valor=?");
+    $cf->bind_param('ss', $fuenteUsada, $fuenteUsada);
+    $cf->execute();
 
     return ['actualizados' => $actualizados, 'nuevos_creados' => $nuevosCreados, 'nuevos_pendientes' => $nuevosPendientes];
 }
@@ -1019,6 +1217,13 @@ function setupDB($db) {
         created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
     ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4");
 
+    // Productos que se borraron o rechazaron a mano: el sync no los vuelve a crear.
+    // Se sacan de acá si se cargan de nuevo a mano o por Excel.
+    $db->query("CREATE TABLE IF NOT EXISTS sync_descartados (
+        codigo VARCHAR(50) PRIMARY KEY,
+        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4");
+
     $db->query("CREATE TABLE IF NOT EXISTS manager_sync_log (
         id INT AUTO_INCREMENT PRIMARY KEY,
         run_id VARCHAR(50) NOT NULL,
@@ -1140,6 +1345,9 @@ switch ($action) {
         $stmt->bind_param('sssddssiisi', $data['codigo'], $data['descripcion'], $data['categoria'], $data['precio_mayorista'], $pvp, $data['foto'], $data['estado'], $orden, $multiplo, $codigoBarras, $mostrar);
         if ($stmt->execute()) {
             $newId = $db->insert_id;
+            $qd = $db->prepare("DELETE FROM sync_descartados WHERE codigo=?");
+            $qd->bind_param('s', $data['codigo']);
+            $qd->execute();
             // Guardar colores
             $colores = $data['colores'] ?? [];
             foreach ($colores as $cid) {
@@ -1193,6 +1401,11 @@ switch ($action) {
         $stmt = $db->prepare("DELETE FROM productos WHERE id=?");
         $stmt->bind_param('i', $id);
         $stmt->execute();
+        if ($prod && !empty($prod['codigo'])) {
+            $dc = $db->prepare("INSERT IGNORE INTO sync_descartados (codigo) VALUES (?)");
+            $dc->bind_param('s', $prod['codigo']);
+            $dc->execute();
+        }
         $deleted_img = false;
         if ($prod) {
             $imgPath = null;
@@ -1330,7 +1543,12 @@ switch ($action) {
                 $multiplo = isset($p['MULTIPLO']) && $p['MULTIPLO'] !== '' ? max(1, intval($p['MULTIPLO'])) : 1;
                 $stmt = $db->prepare("INSERT INTO productos (codigo,descripcion,categoria,precio_mayorista,pvp,estado,orden,multiplo,codigo_barras,mostrar) VALUES (?,?,?,?,?,?,?,?,?,?)");
                 $stmt->bind_param('sssddsiisi', $codigo, $desc, $cat, $may, $pvp, $estado, $o, $multiplo, $cb, $mostrar);
-                if ($stmt->execute()) $imported++;
+                if ($stmt->execute()) {
+                    $imported++;
+                    $qd = $db->prepare("DELETE FROM sync_descartados WHERE codigo=?");
+                    $qd->bind_param('s', $codigo);
+                    $qd->execute();
+                }
                 else $errors[] = ['codigo' => $codigo, 'motivo' => $db->error];
             }
         }
@@ -1571,9 +1789,9 @@ switch ($action) {
         $data = json_decode(file_get_contents('php://input'), true);
         checkAuth($data);
         try {
-            $token = manager_login();
-            $diff = manager_sync_diff($db, $token);
-            echo json_encode(['ok' => true] + $diff);
+            $ctx = sync_contexto($db);
+            $diff = manager_sync_diff($db, $ctx);
+            echo json_encode(['ok' => true, 'fuente' => $ctx['fuente']] + $diff);
         } catch (Exception $e) {
             http_response_code(500);
             echo json_encode(['error' => $e->getMessage()]);
@@ -1581,6 +1799,7 @@ switch ($action) {
         break;
 
     case 'manager_sync_apply':
+        set_time_limit(300);
         $data = json_decode(file_get_contents('php://input'), true);
         checkAuth($data);
 
@@ -1592,8 +1811,8 @@ switch ($action) {
         try {
             $modoRow = $db->query("SELECT valor FROM config WHERE clave='manager_sync_mode'")->fetch_assoc();
             $modo = $modoRow ? $modoRow['valor'] : 'manual';
-            $token = manager_login();
-            $diff = manager_sync_diff($db, $token);
+            $ctx = sync_contexto($db);
+            $diff = manager_sync_diff($db, $ctx);
 
             // codigos_incluir: si viene (desde el preview manual con checks por
             // fila), solo se aplican esos códigos — permite destildar filas
@@ -1610,8 +1829,8 @@ switch ($action) {
             }
 
             $runId = 'sync_' . date('Ymd_His') . '_' . substr(uniqid(), -4);
-            $resumen = manager_sync_aplicar($db, $diff, $modo, $runId, $token);
-            echo json_encode(['ok' => true, 'modo' => $modo, 'run_id' => $runId, 'por_marca' => $diff['por_marca']] + $resumen);
+            $resumen = manager_sync_aplicar($db, $diff, $modo, $runId, $ctx);
+            echo json_encode(['ok' => true, 'modo' => $modo, 'fuente' => $ctx['fuente'], 'run_id' => $runId, 'por_marca' => $diff['por_marca']] + $resumen);
         } catch (Exception $e) {
             http_response_code(500);
             echo json_encode(['error' => $e->getMessage()]);
@@ -1621,6 +1840,7 @@ switch ($action) {
         break;
 
     case 'manager_sync_cron':
+        set_time_limit(300);
         // Sin sesión — autenticado por token, para poder dispararse desde un Cron Job de Ferozo
         $token_recibido = $_GET['token'] ?? '';
         if (!hash_equals(MANAGER_SYNC_TOKEN, $token_recibido)) {
@@ -1641,11 +1861,13 @@ switch ($action) {
             die(json_encode(['error' => 'Ya hay una sincronización en curso']));
         }
         try {
-            $token = manager_login();
-            $diff = manager_sync_diff($db, $token);
+            $ctx = sync_contexto($db);
+            $diff = manager_sync_diff($db, $ctx);
             $runId = 'sync_' . date('Ymd_His') . '_' . substr(uniqid(), -4);
-            $resumen = manager_sync_aplicar($db, $diff, $modo, $runId, $token);
-            echo json_encode(['ok' => true, 'modo' => $modo, 'run_id' => $runId, 'por_marca' => $diff['por_marca']] + $resumen);
+            $resumen = manager_sync_aplicar($db, $diff, $modo, $runId, $ctx);
+            // El cron corre seguido: no dejar crecer el log para siempre (solo se lee la última corrida)
+            $db->query("DELETE FROM manager_sync_log WHERE created_at < DATE_SUB(NOW(), INTERVAL 30 DAY)");
+            echo json_encode(['ok' => true, 'modo' => $modo, 'fuente' => $ctx['fuente'], 'run_id' => $runId, 'por_marca' => $diff['por_marca']] + $resumen);
         } catch (Exception $e) {
             http_response_code(500);
             echo json_encode(['error' => $e->getMessage()]);
@@ -1666,8 +1888,8 @@ switch ($action) {
         if (!$ids) { http_response_code(400); die(json_encode(['error' => 'ids requerido'])); }
         $runId = 'sync_' . date('Ymd_His') . '_' . substr(uniqid(), -4);
         $creados = 0; $errors = [];
-        $tokenFoto = null;
-        try { $tokenFoto = manager_login(); } catch (Exception $e) { /* sin foto si falla el login, no bloquea la aprobación */ }
+        $ctxFoto = null;
+        try { $ctxFoto = sync_contexto($db); } catch (Exception $e) { /* sin foto si falla la fuente, no bloquea la aprobación */ }
         foreach ($ids as $id) {
             $stmt = $db->prepare("SELECT * FROM manager_sync_pendientes WHERE id=?");
             $stmt->bind_param('i', $id);
@@ -1683,7 +1905,7 @@ switch ($action) {
             $snap->bind_param('ss', $runId, $p['codigo']);
             $snap->execute();
 
-            $foto = $tokenFoto ? manager_fetch_foto($tokenFoto, $p['codigo']) : null;
+            $foto = $ctxFoto ? sync_fetch_foto($ctxFoto, $p['codigo']) : null;
             $o = 0; $multiplo = 1;
             $ins = $db->prepare("INSERT INTO productos (codigo,descripcion,categoria,precio_mayorista,pvp,estado,orden,multiplo,codigo_barras,foto) VALUES (?,?,?,?,?,?,?,?,?,?)");
             $ins->bind_param('sssddsiiss', $p['codigo'], $p['descripcion'], $p['categoria'], $p['precio_mayorista'], $p['pvp'], $p['estado'], $o, $multiplo, $p['codigo_barras'], $foto);
@@ -1705,8 +1927,13 @@ switch ($action) {
         $ids = array_map('intval', $data['ids'] ?? []);
         if (!$ids) { http_response_code(400); die(json_encode(['error' => 'ids requerido'])); }
         $ph = implode(',', array_fill(0, count($ids), '?'));
+        $tipos = str_repeat('i', count($ids));
+        // Lo rechazado no vuelve a aparecer en la próxima corrida
+        $dc = $db->prepare("INSERT IGNORE INTO sync_descartados (codigo) SELECT codigo FROM manager_sync_pendientes WHERE id IN ($ph)");
+        $dc->bind_param($tipos, ...$ids);
+        $dc->execute();
         $stmt = $db->prepare("DELETE FROM manager_sync_pendientes WHERE id IN ($ph)");
-        $stmt->bind_param(str_repeat('i', count($ids)), ...$ids);
+        $stmt->bind_param($tipos, ...$ids);
         $stmt->execute();
         echo json_encode(['ok' => true, 'eliminados' => $stmt->affected_rows]);
         break;
@@ -1716,12 +1943,26 @@ switch ($action) {
         checkAuth($data);
         $modoRow = $db->query("SELECT valor FROM config WHERE clave='manager_sync_mode'")->fetch_assoc();
         $modo = $modoRow ? $modoRow['valor'] : 'manual';
+        // Fuente de datos: la elegida (o la que corresponde si nadie eligió) y la que usó la última corrida
+        $fRow = $db->query("SELECT valor FROM config WHERE clave='sync_fuente'")->fetch_assoc();
+        $fUlt = $db->query("SELECT valor FROM config WHERE clave='manager_sync_fuente_ultima'")->fetch_assoc();
+        $fuenteInfo = [
+            'fuente' => $fRow ? $fRow['valor'] : (odoo_configurado() ? 'odoo' : 'manager'),
+            'fuente_elegida' => $fRow ? true : false,
+            'odoo_configurado' => odoo_configurado(),
+            'fuente_ultima_corrida' => $fUlt ? $fUlt['valor'] : null,
+        ];
+        // Con el cron corriendo seguido, la última corrida casi siempre es "sin cambios" y no tiene
+        // nada para deshacer: el botón Deshacer apunta a la última corrida que SÍ cambió algo.
+        $conCambios = $db->query("SELECT import_id, MIN(created_at) AS creado FROM import_snapshots WHERE import_id LIKE 'sync\_%' GROUP BY import_id ORDER BY creado DESC LIMIT 1")->fetch_assoc();
+        $fuenteInfo['run_con_cambios'] = $conCambios ? $conCambios['import_id'] : null;
+        $fuenteInfo['run_con_cambios_fecha'] = $conCambios ? $conCambios['creado'] : null;
         $ultimo = $db->query("SELECT run_id FROM manager_sync_log ORDER BY created_at DESC LIMIT 1")->fetch_assoc();
-        if (!$ultimo) { echo json_encode(['ok' => true, 'modo' => $modo, 'run_id' => null, 'filas' => []]); break; }
+        if (!$ultimo) { echo json_encode(['ok' => true, 'modo' => $modo, 'run_id' => null, 'filas' => []] + $fuenteInfo); break; }
         $stmt = $db->prepare("SELECT marca, ok, mensaje, actualizados, nuevos, created_at FROM manager_sync_log WHERE run_id=?");
         $stmt->bind_param('s', $ultimo['run_id']);
         $stmt->execute();
-        echo json_encode(['ok' => true, 'modo' => $modo, 'run_id' => $ultimo['run_id'], 'filas' => $stmt->get_result()->fetch_all(MYSQLI_ASSOC)]);
+        echo json_encode(['ok' => true, 'modo' => $modo, 'run_id' => $ultimo['run_id'], 'filas' => $stmt->get_result()->fetch_all(MYSQLI_ASSOC)] + $fuenteInfo);
         break;
 
     // ── SYNC MINORISTA CON WOOCOMMERCE (travelblue.com.ar) ──────────────────

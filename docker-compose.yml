@@ -15,6 +15,11 @@ services:
       DB_USER: root
       DB_PASS: root
       DB_NAME: travelblue
+      # Solo para probar el sync desde Odoo en local: se toman del entorno de la
+      # terminal al hacer `docker compose up` (vacías si no están definidas). Nunca
+      # poner valores acá — en producción van en db.php.
+      ODOO_BASE_URL: ${ODOO_BASE_URL:-}
+      ODOO_API_KEY: ${ODOO_API_KEY:-}
     depends_on:
       db:
         condition: service_healthy

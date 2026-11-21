@@ -3459,6 +3459,14 @@ async function loadSyncStatus() {
         if (!json.ok) return;
         var radio = document.querySelector('input[name="syncMode"][value="' + json.modo + '"]');
         if (radio) radio.checked = true;
+        var selFuente = document.getElementById("syncFuente");
+        if (selFuente) selFuente.value = json.fuente;
+        var notaFuente = document.getElementById("syncFuenteNota");
+        if (notaFuente) {
+            notaFuente.textContent = !json.odoo_configurado
+                ? (json.fuente_elegida ? "⚠ Faltan las credenciales de Odoo en el servidor." : "Odoo todavía no está configurado en el servidor: se usa Manager.")
+                : "";
+        }
         var line = document.getElementById("syncStatusLine");
         if (!line) return;
         if (!json.run_id) {
@@ -3467,15 +3475,32 @@ async function loadSyncStatus() {
         }
         var partes = json.filas.map(function (f) {
             var estado = f.ok == 1 ? "OK" : "FALLÓ" + (f.mensaje ? " (" + f.mensaje + ")" : "");
-            var detalle = f.ok == 1 ? " (" + f.actualizados + " act., " + f.nuevos + " nuevos)" : "";
+            var detalle = f.ok == 1 ? " (" + f.actualizados + " act., " + f.nuevos + " nuevos" + (f.mensaje ? "; " + f.mensaje : "") + ")" : "";
             return f.marca + " " + estado + detalle;
         });
         var d = new Date(json.filas[0].created_at.replace(" ", "T"));
         var fechaStr = d.toLocaleDateString("es-AR") + " " + d.getHours().toString().padStart(2, "0") + ":" + d.getMinutes().toString().padStart(2, "0");
-        line.innerHTML =
-            "Última sync: " + fechaStr + " — " + partes.join(", ") +
-            " <button onclick=\"undoLastSync('" + json.run_id + "')\" style=\"margin-left:6px;font-size:11px;padding:2px 8px;border-radius:12px;border:1px solid #ccc;background:#fff;cursor:pointer;color:#c62828\">↩ Deshacer</button>";
+        var fuenteTxt = json.fuente_ultima_corrida ? " [fuente: " + (json.fuente_ultima_corrida === "odoo" ? "Odoo" : "Manager") + "]" : "";
+        var btnDeshacer = "";
+        if (json.run_con_cambios) {
+            var dc = new Date(json.run_con_cambios_fecha.replace(" ", "T"));
+            var dcStr = dc.toLocaleDateString("es-AR") + " " + dc.getHours().toString().padStart(2, "0") + ":" + dc.getMinutes().toString().padStart(2, "0");
+            btnDeshacer = "<div style=\"margin-top:6px\">Última corrida que cambió algo: " + dcStr +
+                " <button onclick=\"undoLastSync('" + json.run_con_cambios + "')\" style=\"margin-left:6px;font-size:11px;padding:2px 8px;border-radius:12px;border:1px solid #ccc;background:#fff;cursor:pointer;color:#c62828\">↩ Deshacer esa corrida</button></div>";
+        }
+        line.innerHTML = "Última sync: " + fechaStr + fuenteTxt + " — " + partes.join(", ") + btnDeshacer;
     } catch (e) {}
+}
+
+async function setSyncFuente(valor) {
+    var res = await fetch(API + "?action=config_set", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ _user: authUser, _pass: authPass, clave: "sync_fuente", valor: valor }),
+    });
+    var json = await res.json();
+    if (json.ok) toast("Fuente de sincronización: " + (valor === "odoo" ? "Odoo" : "Manager"));
+    loadSyncStatus();
 }
 
 async function setSyncMode(modo) {

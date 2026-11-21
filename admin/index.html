@@ -10,7 +10,7 @@
             href="https://fonts.googleapis.com/css2?family=Sora:wght@600;700;800&family=Work+Sans:wght@400;500;600;700&display=swap"
             rel="stylesheet"
         />
-        <link rel="stylesheet" href="../assets/css/admin.css?v=20261014" />
+        <link rel="stylesheet" href="../assets/css/admin.css?v=20261121" />
         <style>
             /* ── Modal header / close button ── */
             .modal-head {
@@ -644,11 +644,19 @@
 
                         <div class="cfg-tab-content" id="cfgTab-sync">
                             <div class="config-box" style="max-width:600px">
-                                <h3>🔄 Sincronización con Manager</h3>
+                                <h3>🔄 Sincronización del catálogo mayorista</h3>
                                 <p style="font-size:13px;color:var(--muted);margin-bottom:12px">
-                                    Trae precio, estado y productos nuevos desde Manager2Max.
-                                    Elegí cómo se aplican los cambios.
+                                    Trae precio, estado y productos nuevos de Travel Blue, Anomeo y Slooth.
+                                    Elegí de dónde y cómo se aplican los cambios.
                                 </p>
+                                <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:12px;font-size:13px">
+                                    <label for="syncFuente"><strong>Fuente de datos:</strong></label>
+                                    <select id="syncFuente" onchange="setSyncFuente(this.value)" style="padding:6px 10px;border:1.5px solid var(--border);border-radius:8px;font-size:13px">
+                                        <option value="odoo">Odoo (recomendado)</option>
+                                        <option value="manager">Manager</option>
+                                    </select>
+                                    <span id="syncFuenteNota" style="font-size:12px;color:var(--muted)"></span>
+                                </div>
                                 <div style="display:flex;flex-direction:column;gap:8px;margin-bottom:14px">
                                     <label style="display:flex;align-items:flex-start;gap:8px;font-size:13px;cursor:pointer">
                                         <input type="radio" name="syncMode" value="manual" onchange="setSyncMode(this.value)" style="margin-top:2px" />
@@ -656,11 +664,11 @@
                                     </label>
                                     <label style="display:flex;align-items:flex-start;gap:8px;font-size:13px;cursor:pointer">
                                         <input type="radio" name="syncMode" value="semiautomatico" onchange="setSyncMode(this.value)" style="margin-top:2px" />
-                                        <span><strong>Semiautomático</strong> — precio/estado se aplican solos, productos nuevos esperan tu aprobación</span>
+                                        <span><strong>Semiautomático</strong> — precio/estado se aplican solos, los productos nuevos publicados esperan tu aprobación</span>
                                     </label>
                                     <label style="display:flex;align-items:flex-start;gap:8px;font-size:13px;cursor:pointer">
                                         <input type="radio" name="syncMode" value="automatico" onchange="setSyncMode(this.value)" style="margin-top:2px" />
-                                        <span><strong>Automático</strong> — todo se aplica solo, incluidas altas de producto</span>
+                                        <span><strong>Automático</strong> — todo se aplica solo, incluidas las altas de productos nuevos publicados (los no publicados y los exhibidores no se crean solos)</span>
                                     </label>
                                 </div>
                                 <div id="syncStatusLine" style="font-size:12.5px;color:var(--muted);margin-bottom:12px">Cargando estado…</div>
@@ -1618,7 +1626,7 @@
         </div>
 
         <script src="https://cdnjs.cloudflare.com/ajax/libs/xlsx/0.18.5/xlsx.full.min.js"></script>
-        <script src="../assets/js/admin.js?v=20261014"></script>
+        <script src="../assets/js/admin.js?v=20261121"></script>
         <script>
             var DATA_INICIAL = [
                 {
