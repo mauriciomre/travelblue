@@ -2563,8 +2563,9 @@ switch ($action) {
     case 'woo_sync_cron':
         set_time_limit(300);
         // Sin sesión — autenticado por token, para poder dispararse desde un Cron Job de Ferozo
-        $token_recibido = $_GET['token'] ?? '';
-        if (!hash_equals(WOO_SYNC_TOKEN, $token_recibido)) {
+        // Acepta el token propio del minorista o el del sync mayorista (los dos solo disparan syncs)
+        $token_recibido = (string)($_GET['token'] ?? '');
+        if (!hash_equals(WOO_SYNC_TOKEN, $token_recibido) && !hash_equals(MANAGER_SYNC_TOKEN, $token_recibido)) {
             http_response_code(401);
             die(json_encode(['error' => 'Token inválido']));
         }
