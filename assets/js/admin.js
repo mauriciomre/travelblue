@@ -3467,6 +3467,7 @@ async function loadSyncStatus() {
                 ? (json.fuente_elegida ? "⚠ Faltan las credenciales de Odoo en el servidor." : "Odoo todavía no está configurado en el servidor: se usa Manager.")
                 : "";
         }
+        renderClaveOdooAviso(json);
         var line = document.getElementById("syncStatusLine");
         if (!line) return;
         if (!json.run_id) {
@@ -3490,6 +3491,33 @@ async function loadSyncStatus() {
         }
         line.innerHTML = "Última sync: " + fechaStr + fuenteTxt + " — " + partes.join(", ") + btnDeshacer;
     } catch (e) {}
+}
+
+// Aviso de vencimiento de la clave de Odoo (la renueva sola el cron unos días antes; esto avisa si no pudo)
+function renderClaveOdooAviso(json) {
+    var el = document.getElementById("syncClaveAviso");
+    if (!el) return;
+    var estado = json.odoo_clave_estado || "";
+    var visible = json.fuente === "odoo" && json.odoo_configurado && (json.odoo_clave_expira || estado);
+    if (!visible) { el.style.display = "none"; return; }
+    var fmt = function (s) { return new Date(s.replace(" ", "T") + "Z").toLocaleDateString("es-AR"); };
+    var txt = "", color = "var(--muted)";
+    if (json.odoo_clave_expira) {
+        var dias = Math.ceil((new Date(json.odoo_clave_expira.replace(" ", "T") + "Z") - Date.now()) / 86400000);
+        if (dias < 0) { txt = "La clave de Odoo VENCIÓ el " + fmt(json.odoo_clave_expira) + ": la sincronización no funciona hasta renovarla."; color = "#c62828"; }
+        else {
+            txt = "Clave de Odoo: vence el " + fmt(json.odoo_clave_expira) + " (faltan " + dias + (dias === 1 ? " día" : " días") + ")";
+            if (dias <= 14) color = "#c62828"; else if (dias <= 30) color = "#b26a00";
+        }
+        if (json.odoo_clave_renovada) txt += " · se renovó sola el " + fmt(json.odoo_clave_renovada.replace(" ", "T").replace("T", " "));
+    }
+    if (estado.indexOf("ERROR") === 0) {
+        txt += (txt ? " — " : "") + "no se pudo renovar/leer la clave sola (" + estado.replace(/^ERROR:\s*/, "") + "). Renovala a mano antes de que venza.";
+        color = "#c62828";
+    }
+    el.textContent = txt;
+    el.style.color = color;
+    el.style.display = "block";
 }
 
 async function setSyncFuente(valor) {

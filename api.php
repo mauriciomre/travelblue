@@ -74,8 +74,92 @@ define('ODOO_LISTA_MAYORISTA_SIN_IVA', 11);
 define('ODOO_LISTA_PVP', 5);
 define('ODOO_IVA', 1.21);
 
+// Autorrenovación de la clave de Odoo (las claves vencen como máximo a los 3 meses): unos días antes
+// de que venza, la propia clave crea una nueva (res.users.apikeys/generate, probado en TEST el 28/11/2026),
+// se verifica que funcione y se guarda en la tabla config. Odoo NO permite revocar la vieja por API:
+// queda hasta que venza sola. Si en db.php se carga a mano otra clave, esa pasa a mandar.
+if (!defined('ODOO_RENOVAR_ANTES_DIAS')) define('ODOO_RENOVAR_ANTES_DIAS', intval(getenv('ODOO_RENOVAR_ANTES_DIAS') ?: 14));
+if (!defined('ODOO_CLAVE_DIAS'))         define('ODOO_CLAVE_DIAS', intval(getenv('ODOO_CLAVE_DIAS') ?: 85));
+
 function odoo_configurado() {
     return ODOO_BASE_URL !== '' && ODOO_API_KEY !== '';
+}
+
+// Clave que usa odoo_call(): la renovada (guardada en config) mientras siga siendo "hija" de la de db.php, o la de db.php.
+function odoo_key_activa($set = null) {
+    static $k = null;
+    if ($set !== null) $k = $set;
+    return $k ?? ODOO_API_KEY;
+}
+
+function odoo_cargar_clave($db) {
+    $cfg = [];
+    $r = $db->query("SELECT clave, valor FROM config WHERE clave IN ('odoo_api_key','odoo_api_key_origen')");
+    if ($r) while ($row = $r->fetch_assoc()) $cfg[$row['clave']] = $row['valor'];
+    if (!empty($cfg['odoo_api_key']) && !empty($cfg['odoo_api_key_origen'])
+        && hash_equals($cfg['odoo_api_key_origen'], hash('sha256', ODOO_API_KEY))) {
+        odoo_key_activa($cfg['odoo_api_key']);
+    }
+}
+
+// Lee el vencimiento de la clave (claves del propio usuario, vía API) y, si $renovar y falta poco, la renueva.
+// Nunca corta el sync: cualquier problema queda en config.odoo_clave_estado y se muestra en Configuración.
+function odoo_gestionar_clave($db, $renovar) {
+    $guardar = function ($k, $v) use ($db) {
+        $st = $db->prepare("INSERT INTO config (clave, valor) VALUES (?,?) ON DUPLICATE KEY UPDATE valor=?");
+        $st->bind_param('sss', $k, $v, $v);
+        $st->execute();
+    };
+    try {
+        $uid = odoo_call('res.users', 'context_get', [])['uid'] ?? null;
+        if (!$uid) throw new Exception('no se pudo identificar al usuario de la clave');
+        $claves = odoo_call('res.users.apikeys', 'search_read', [
+            'domain' => [['user_id', '=', $uid]],
+            'fields' => ['name', 'expiration_date'],
+        ]);
+        // El usuario puede tener varias claves (la del bot de Manager, otras plataformas). Una vez renovada,
+        // la nuestra es la de nombre catalogo-tb-* con vencimiento más lejano; antes de la primera renovación
+        // no hay forma de saber cuál es (Odoo no lo dice), así que se toma la que vence primero entre las
+        // vigentes: avisar/renovar de más es inocuo, de menos no. Y se renueva a lo sumo 1 vez por día,
+        // para no llenar de claves (máx. 10 programáticas) si algo se comporta raro.
+        $propias = null; $prox = null; $sinVencimiento = false;
+        foreach ($claves as $c) {
+            if (empty($c['expiration_date'])) { $sinVencimiento = true; continue; }
+            $t = strtotime($c['expiration_date'] . ' UTC');
+            if ($t === false || $t <= time()) continue;
+            if (strpos((string)$c['name'], 'catalogo-tb-') === 0 && ($propias === null || $t > $propias)) $propias = $t;
+            if ($prox === null || $t < $prox) $prox = $t;
+        }
+        if ($propias !== null) $prox = $propias;
+        if ($prox === null) {
+            $guardar('odoo_clave_expira', '');
+            $guardar('odoo_clave_estado', $sinVencimiento ? 'clave sin vencimiento' : 'ERROR: no hay claves vigentes para leer el vencimiento');
+            return;
+        }
+        $guardar('odoo_clave_expira', gmdate('Y-m-d H:i:s', $prox));
+        $dias = ($prox - time()) / 86400;
+        if (!$renovar || $dias > ODOO_RENOVAR_ANTES_DIAS) { $guardar('odoo_clave_estado', 'ok'); return; }
+        $ult = $db->query("SELECT valor FROM config WHERE clave='odoo_clave_renovada'")->fetch_assoc();
+        if ($ult && strtotime($ult['valor']) > time() - 86400) { $guardar('odoo_clave_estado', 'ok'); return; }
+
+        $nuevaExp = gmdate('Y-m-d H:i:s', time() + ODOO_CLAVE_DIAS * 86400);
+        $nueva = odoo_call('res.users.apikeys', 'generate', [
+            'key' => odoo_key_activa(),
+            'name' => 'catalogo-tb-' . date('Y-m-d'),
+            'scope' => null,
+            'expiration_date' => $nuevaExp,
+        ]);
+        if (!is_string($nueva) || strlen($nueva) < 20) throw new Exception('Odoo no devolvió una clave válida');
+        odoo_call('res.users', 'context_get', [], $nueva); // la nueva tiene que funcionar ANTES de reemplazar la actual
+        $guardar('odoo_api_key', $nueva);
+        $guardar('odoo_api_key_origen', hash('sha256', ODOO_API_KEY));
+        odoo_key_activa($nueva);
+        $guardar('odoo_clave_expira', $nuevaExp);
+        $guardar('odoo_clave_renovada', date('Y-m-d H:i:s'));
+        $guardar('odoo_clave_estado', 'renovada automáticamente');
+    } catch (Exception $e) {
+        $guardar('odoo_clave_estado', 'ERROR: ' . substr($e->getMessage(), 0, 200));
+    }
 }
 
 // Devuelve ['fuente' => 'odoo'|'manager', 'token' => token de Manager o null].
@@ -83,24 +167,27 @@ function odoo_configurado() {
 // configurado y Manager si no, para no romper un deploy hecho antes de cargar la
 // clave. Si se eligió Odoo explícitamente y falta la clave, falla fuerte (no
 // cambia de fuente en silencio).
-function sync_contexto($db) {
+function sync_contexto($db, $clave = null) {
     $row = $db->query("SELECT valor FROM config WHERE clave='sync_fuente'")->fetch_assoc();
     $pedida = $row ? $row['valor'] : null;
     if ($pedida === null) $pedida = odoo_configurado() ? 'odoo' : 'manager';
     if ($pedida === 'odoo') {
         if (!odoo_configurado()) throw new Exception('La fuente es Odoo pero faltan ODOO_BASE_URL / ODOO_API_KEY en db.php. Cargalas o cambiá la fuente a Manager en Configuración.');
+        odoo_cargar_clave($db);
+        // $clave: 'leer' = solo actualizar el vencimiento; 'renovar' = además renovar si falta poco (apply/cron, con el candado tomado)
+        if ($clave === 'leer' || $clave === 'renovar') odoo_gestionar_clave($db, $clave === 'renovar');
         return ['fuente' => 'odoo', 'token' => null];
     }
     return ['fuente' => 'manager', 'token' => manager_login()];
 }
 
-function odoo_call($model, $method, $body) {
+function odoo_call($model, $method, $body, $key = null) {
     $base = rtrim(ODOO_BASE_URL, '/');
     if (substr($base, -7) !== '/json/2') $base .= '/json/2';
     $ch = curl_init("$base/$model/$method");
     curl_setopt($ch, CURLOPT_RETURNTRANSFER, true);
     curl_setopt($ch, CURLOPT_POST, true);
-    curl_setopt($ch, CURLOPT_HTTPHEADER, ['Authorization: bearer ' . ODOO_API_KEY, 'Content-Type: application/json', 'User-Agent: travelblue-catalogo-sync']);
+    curl_setopt($ch, CURLOPT_HTTPHEADER, ['Authorization: bearer ' . ($key ?? odoo_key_activa()), 'Content-Type: application/json', 'User-Agent: travelblue-catalogo-sync']);
     curl_setopt($ch, CURLOPT_POSTFIELDS, json_encode($body, JSON_UNESCAPED_UNICODE));
     curl_setopt($ch, CURLOPT_CONNECTTIMEOUT, 10);
     curl_setopt($ch, CURLOPT_TIMEOUT, 60);
@@ -1789,7 +1876,7 @@ switch ($action) {
         $data = json_decode(file_get_contents('php://input'), true);
         checkAuth($data);
         try {
-            $ctx = sync_contexto($db);
+            $ctx = sync_contexto($db, 'leer');
             $diff = manager_sync_diff($db, $ctx);
             echo json_encode(['ok' => true, 'fuente' => $ctx['fuente']] + $diff);
         } catch (Exception $e) {
@@ -1811,7 +1898,7 @@ switch ($action) {
         try {
             $modoRow = $db->query("SELECT valor FROM config WHERE clave='manager_sync_mode'")->fetch_assoc();
             $modo = $modoRow ? $modoRow['valor'] : 'manual';
-            $ctx = sync_contexto($db);
+            $ctx = sync_contexto($db, 'renovar');
             $diff = manager_sync_diff($db, $ctx);
 
             // codigos_incluir: si viene (desde el preview manual con checks por
@@ -1861,7 +1948,7 @@ switch ($action) {
             die(json_encode(['error' => 'Ya hay una sincronización en curso']));
         }
         try {
-            $ctx = sync_contexto($db);
+            $ctx = sync_contexto($db, 'renovar');
             $diff = manager_sync_diff($db, $ctx);
             $runId = 'sync_' . date('Ymd_His') . '_' . substr(uniqid(), -4);
             $resumen = manager_sync_aplicar($db, $diff, $modo, $runId, $ctx);
@@ -1952,6 +2039,13 @@ switch ($action) {
             'odoo_configurado' => odoo_configurado(),
             'fuente_ultima_corrida' => $fUlt ? $fUlt['valor'] : null,
         ];
+        // Estado de la clave de Odoo (nunca el valor de la clave, solo vencimiento y estado)
+        $ck = [];
+        $rk = $db->query("SELECT clave, valor FROM config WHERE clave IN ('odoo_clave_expira','odoo_clave_estado','odoo_clave_renovada')");
+        if ($rk) while ($row = $rk->fetch_assoc()) $ck[$row['clave']] = $row['valor'];
+        $fuenteInfo['odoo_clave_expira'] = ($ck['odoo_clave_expira'] ?? '') !== '' ? $ck['odoo_clave_expira'] : null;
+        $fuenteInfo['odoo_clave_estado'] = $ck['odoo_clave_estado'] ?? null;
+        $fuenteInfo['odoo_clave_renovada'] = $ck['odoo_clave_renovada'] ?? null;
         // Con el cron corriendo seguido, la última corrida casi siempre es "sin cambios" y no tiene
         // nada para deshacer: el botón Deshacer apunta a la última corrida que SÍ cambió algo.
         $conCambios = $db->query("SELECT import_id, MIN(created_at) AS creado FROM import_snapshots WHERE import_id LIKE 'sync\_%' GROUP BY import_id ORDER BY creado DESC LIMIT 1")->fetch_assoc();

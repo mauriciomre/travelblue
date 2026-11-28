@@ -20,6 +20,9 @@ services:
       # poner valores acá — en producción van en db.php.
       ODOO_BASE_URL: ${ODOO_BASE_URL:-}
       ODOO_API_KEY: ${ODOO_API_KEY:-}
+      # Opcionales, solo para probar la autorrenovación de la clave (vacías = valores por defecto)
+      ODOO_RENOVAR_ANTES_DIAS: ${ODOO_RENOVAR_ANTES_DIAS:-}
+      ODOO_CLAVE_DIAS: ${ODOO_CLAVE_DIAS:-}
     depends_on:
       db:
         condition: service_healthy
