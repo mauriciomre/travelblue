@@ -530,8 +530,10 @@ function manager_sync_diff($db, $ctx) {
                 $chk->execute();
                 $existing = $chk->get_result()->fetch_assoc();
                 if ($existing) {
-                    $cambia = round(floatval($existing['precio_mayorista']), 2) !== round(floatval($it['precio_mayorista']), 2)
-                        || round(floatval($existing['pvp']), 2) !== round(floatval($it['pvp']), 2)
+                    // Diferencias de menos de 5 centavos son redondeo entre sistemas (el catálogo muestra el precio
+                    // sin decimales): no cuentan como cambio de precio.
+                    $cambia = abs(floatval($existing['precio_mayorista']) - floatval($it['precio_mayorista'])) >= 0.05
+                        || abs(floatval($existing['pvp']) - floatval($it['pvp'])) >= 0.05
                         || $existing['estado'] !== $it['estado']
                         || trim($existing['descripcion']) !== $it['descripcion']
                         || trim($existing['categoria']) !== $it['categoria'];
