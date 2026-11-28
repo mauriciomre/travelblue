@@ -23,6 +23,11 @@ services:
       # Opcionales, solo para probar la autorrenovación de la clave (vacías = valores por defecto)
       ODOO_RENOVAR_ANTES_DIAS: ${ODOO_RENOVAR_ANTES_DIAS:-}
       ODOO_CLAVE_DIAS: ${ODOO_CLAVE_DIAS:-}
+      # Avisos por WhatsApp (Ultramsg): solo para probar en local, apuntando a un servidor falso (ULTRAMSG_BASE)
+      ULTRAMSG_INSTANCE: ${ULTRAMSG_INSTANCE:-}
+      ULTRAMSG_TOKEN: ${ULTRAMSG_TOKEN:-}
+      ULTRAMSG_TO: ${ULTRAMSG_TO:-}
+      ULTRAMSG_BASE: ${ULTRAMSG_BASE:-}
     depends_on:
       db:
         condition: service_healthy

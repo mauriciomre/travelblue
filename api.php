@@ -74,6 +74,161 @@ define('ODOO_LISTA_MAYORISTA_SIN_IVA', 11);
 define('ODOO_LISTA_PVP', 5);
 define('ODOO_IVA', 1.21);
 
+// ── Avisos por WhatsApp (Ultramsg) ─────────────────────────────────────────
+// Mismo proveedor, instancia y destinatario que la sync Manager→Odoo (integracion-manager-odoo/
+// notificaciones.py). Credenciales en db.php (ULTRAMSG_INSTANCE / ULTRAMSG_TOKEN / ULTRAMSG_TO), nunca
+// en el repo. Misma política de avisos: UNO al empezar la falla, un recordatorio cada 30 min si sigue
+// igual, uno nuevo si cambia la causa y UN "recuperado" cuando vuelve a andar (no un mensaje por corrida).
+if (!defined('ULTRAMSG_INSTANCE')) define('ULTRAMSG_INSTANCE', getenv('ULTRAMSG_INSTANCE') ?: '');
+if (!defined('ULTRAMSG_TOKEN'))    define('ULTRAMSG_TOKEN',    getenv('ULTRAMSG_TOKEN')    ?: '');
+if (!defined('ULTRAMSG_TO'))       define('ULTRAMSG_TO',       getenv('ULTRAMSG_TO')       ?: '');
+if (!defined('ULTRAMSG_BASE'))     define('ULTRAMSG_BASE',     getenv('ULTRAMSG_BASE')     ?: 'https://api.ultramsg.com');
+define('ALERTA_RECORDAR_MIN', 30);
+
+// Destinatario: el que se carga en Configuración → Sincronización (config.wa_destino); si no hay, el de db.php.
+function wa_destino() {
+    global $db;
+    $r = $db ? $db->query("SELECT valor FROM config WHERE clave='wa_destino'") : null;
+    $row = $r ? $r->fetch_assoc() : null;
+    return ($row && $row['valor'] !== '') ? $row['valor'] : ULTRAMSG_TO;
+}
+
+function wa_credenciales() {
+    return ULTRAMSG_INSTANCE !== '' && ULTRAMSG_TOKEN !== '';
+}
+
+function wa_configurado() {
+    return wa_credenciales() && wa_destino() !== '';
+}
+
+// Fire-and-forget: devuelve false (sin excepción) si no se pudo enviar.
+function wa_notificar($texto) {
+    if (!wa_configurado()) return false;
+    $ch = curl_init(rtrim(ULTRAMSG_BASE, '/') . '/' . ULTRAMSG_INSTANCE . '/messages/chat');
+    curl_setopt($ch, CURLOPT_RETURNTRANSFER, true);
+    curl_setopt($ch, CURLOPT_POST, true);
+    curl_setopt($ch, CURLOPT_HTTPHEADER, ['Content-Type: application/json']);
+    curl_setopt($ch, CURLOPT_POSTFIELDS, json_encode(['token' => ULTRAMSG_TOKEN, 'to' => wa_destino(), 'body' => $texto], JSON_UNESCAPED_UNICODE));
+    curl_setopt($ch, CURLOPT_CONNECTTIMEOUT, 8);
+    curl_setopt($ch, CURLOPT_TIMEOUT, 15);
+    $resp = curl_exec($ch);
+    $err = curl_error($ch);
+    $code = curl_getinfo($ch, CURLINFO_HTTP_CODE);
+    curl_close($ch);
+    if ($err || $code < 200 || $code >= 300) return false;
+    $d = json_decode($resp, true);
+    return !(is_array($d) && !empty($d['error']));
+}
+
+function alerta_estado($db, $k) {
+    $c = 'alerta_' . $k;
+    $st = $db->prepare("SELECT valor FROM config WHERE clave=?");
+    $st->bind_param('s', $c);
+    $st->execute();
+    $r = $st->get_result()->fetch_assoc();
+    $d = $r ? json_decode($r['valor'], true) : null;
+    return is_array($d) ? $d : null;
+}
+
+function alerta_guardar($db, $k, $estado) {
+    $c = 'alerta_' . $k;
+    if ($estado === null) {
+        $st = $db->prepare("DELETE FROM config WHERE clave=?");
+        $st->bind_param('s', $c);
+    } else {
+        $v = json_encode($estado);
+        $st = $db->prepare("INSERT INTO config (clave, valor) VALUES (?,?) ON DUPLICATE KEY UPDATE valor=?");
+        $st->bind_param('sss', $c, $v, $v);
+    }
+    $st->execute();
+}
+
+// "Misma causa" para no repetir avisos: el texto sin números (horas, códigos, cantidades).
+function alerta_firma($texto) {
+    return substr(trim(preg_replace('/\d+/', '#', (string)$texto)), 0, 60);
+}
+
+// Avisa una falla de $origen ('mayorista' | 'minorista' | 'clave_odoo'). Nunca tira abajo al que llama.
+function alerta_falla($db, $origen, $titulo, $detalle, $recordarMin = ALERTA_RECORDAR_MIN) {
+    try {
+        $ahora = time();
+        $detalle = substr(trim((string)$detalle), 0, 300);
+        $firma = alerta_firma($detalle);
+        $est = alerta_estado($db, $origen);
+        $accion = null;
+        if ($est === null) {
+            $accion = 'nuevo';
+            $nuevo = ['desde' => $ahora, 'firma' => $firma, 'ultimo' => $ahora, 'fallas' => 1];
+        } else {
+            $nuevo = $est;
+            $nuevo['fallas'] = ($est['fallas'] ?? 1) + 1;
+            if (($est['firma'] ?? '') !== $firma) { $accion = 'nuevo'; $nuevo['firma'] = $firma; $nuevo['ultimo'] = $ahora; }
+            elseif ($ahora - ($est['ultimo'] ?? 0) >= $recordarMin * 60) { $accion = 'recordar'; $nuevo['ultimo'] = $ahora; }
+        }
+        if ($accion === null) { alerta_guardar($db, $origen, $nuevo); return; }
+        if ($accion === 'recordar') {
+            $min = intval(($ahora - $nuevo['desde']) / 60);
+            $txt = "⚠️ Catálogo Travel Blue — $titulo sigue fallando hace $min min ({$nuevo['fallas']} corridas seguidas).\n$detalle";
+        } else {
+            $cada = $recordarMin >= 60 ? intval($recordarMin / 60) . ' h' : "$recordarMin min";
+            $txt = "⚠️ Catálogo Travel Blue — $titulo falló\n$detalle\nSolo se vuelve a avisar cada $cada si sigue igual, o cuando se recupere.";
+        }
+        if (wa_notificar($txt)) alerta_guardar($db, $origen, $nuevo);
+        elseif ($est !== null) { $est['fallas'] = $nuevo['fallas']; alerta_guardar($db, $origen, $est); } // reintenta el aviso en la próxima corrida
+    } catch (Throwable $e) { /* un fallo del aviso nunca tapa el error real */ }
+}
+
+// Corrida OK: si había una falla avisada, manda UN "recuperado" y la da por cerrada.
+function alerta_recuperacion($db, $origen, $titulo) {
+    try {
+        $est = alerta_estado($db, $origen);
+        if ($est === null) return;
+        $min = intval((time() - ($est['desde'] ?? time())) / 60);
+        if (wa_notificar("✅ Catálogo Travel Blue — $titulo recuperado: estuvo con falla ~$min min ({$est['fallas']} corridas). Retoma solo.")) {
+            alerta_guardar($db, $origen, null);
+        }
+    } catch (Throwable $e) { }
+}
+
+// Historial de lo que cambió cada sync (se ve en Configuración → Sincronización).
+function sync_fmt_num($v) {
+    $v = floatval($v);
+    return '$' . (abs($v - round($v)) < 0.005 ? number_format($v, 0, ',', '.') : number_format($v, 2, ',', '.'));
+}
+
+function sync_registrar_cambio($db, $runId, $origen, $codigo, $descripcion, $accion, $detalle) {
+    try {
+        $d = mb_substr((string)$descripcion, 0, 250);
+        $t = mb_substr((string)$detalle, 0, 490);
+        $st = $db->prepare("INSERT INTO sync_cambios (run_id, origen, codigo, descripcion, accion, detalle) VALUES (?,?,?,?,?,?)");
+        $st->bind_param('ssssss', $runId, $origen, $codigo, $d, $accion, $t);
+        $st->execute();
+    } catch (Throwable $e) { }
+}
+
+function sync_detalle_mayorista($ant, $it) {
+    $p = [];
+    if (abs(floatval($ant['precio_mayorista']) - floatval($it['precio_mayorista'])) >= 0.05) $p[] = 'mayorista ' . sync_fmt_num($ant['precio_mayorista']) . ' → ' . sync_fmt_num($it['precio_mayorista']);
+    if (abs(floatval($ant['pvp']) - floatval($it['pvp'])) >= 0.05) $p[] = 'PVP ' . sync_fmt_num($ant['pvp']) . ' → ' . sync_fmt_num($it['pvp']);
+    if (($ant['estado'] ?? '') !== $it['estado']) $p[] = 'estado ' . ($ant['estado'] ?? '') . ' → ' . $it['estado'];
+    if (trim($ant['descripcion'] ?? '') !== $it['descripcion']) $p[] = 'título: «' . mb_substr($ant['descripcion'] ?? '', 0, 60) . '» → «' . mb_substr($it['descripcion'], 0, 60) . '»';
+    if (trim($ant['categoria'] ?? '') !== $it['categoria']) $p[] = 'categoría ' . ($ant['categoria'] ?? '') . ' → ' . $it['categoria'];
+    return implode(' · ', $p);
+}
+
+function sync_detalle_woo($cambios) {
+    $etq = ['regular_price' => 'precio', 'sale_price' => 'precio promo', 'stock_status' => 'stock', 'status' => 'estado en tienda',
+            'global_unique_id' => 'código de barras', 'meta_ean' => 'EAN', 'name' => 'título'];
+    $p = [];
+    foreach ($cambios as $campo => $v) {
+        $a = is_scalar($v['antes'] ?? null) ? (string)$v['antes'] : json_encode($v['antes'] ?? '');
+        $d = is_scalar($v['despues'] ?? null) ? (string)$v['despues'] : json_encode($v['despues'] ?? '');
+        if (in_array($campo, ['regular_price', 'sale_price'], true)) { $a = $a === '' ? '—' : sync_fmt_num($a); $d = sync_fmt_num($d); }
+        $p[] = ($etq[$campo] ?? $campo) . ' ' . ($a === '' ? '—' : mb_substr($a, 0, 40)) . ' → ' . mb_substr($d, 0, 40);
+    }
+    return implode(' · ', $p);
+}
+
 // Autorrenovación de la clave de Odoo (las claves vencen como máximo a los 3 meses): unos días antes
 // de que venza, la propia clave crea una nueva (res.users.apikeys/generate, probado en TEST el 28/11/2026),
 // se verifica que funcione y se guarda en la tabla config. Odoo NO permite revocar la vieja por API:
@@ -110,6 +265,7 @@ function odoo_gestionar_clave($db, $renovar) {
         $st->bind_param('sss', $k, $v, $v);
         $st->execute();
     };
+    $leido = false; // si la clave ni se puede leer, ya avisa la sync misma (no mandar dos WhatsApp por lo mismo)
     try {
         $uid = odoo_call('res.users', 'context_get', [])['uid'] ?? null;
         if (!$uid) throw new Exception('no se pudo identificar al usuario de la clave');
@@ -117,6 +273,7 @@ function odoo_gestionar_clave($db, $renovar) {
             'domain' => [['user_id', '=', $uid]],
             'fields' => ['name', 'expiration_date'],
         ]);
+        $leido = true;
         // El usuario puede tener varias claves (la del bot de Manager, otras plataformas). Una vez renovada,
         // la nuestra es la de nombre catalogo-tb-* con vencimiento más lejano; antes de la primera renovación
         // no hay forma de saber cuál es (Odoo no lo dice), así que se toma la que vence primero entre las
@@ -138,9 +295,16 @@ function odoo_gestionar_clave($db, $renovar) {
         }
         $guardar('odoo_clave_expira', gmdate('Y-m-d H:i:s', $prox));
         $dias = ($prox - time()) / 86400;
-        if (!$renovar || $dias > ODOO_RENOVAR_ANTES_DIAS) { $guardar('odoo_clave_estado', 'ok'); return; }
+        if (!$renovar || $dias > ODOO_RENOVAR_ANTES_DIAS) {
+            $guardar('odoo_clave_estado', 'ok');
+            if ($renovar) alerta_recuperacion($db, 'clave_odoo', 'Clave de Odoo');
+            return;
+        }
         $ult = $db->query("SELECT valor FROM config WHERE clave='odoo_clave_renovada'")->fetch_assoc();
         if ($ult && strtotime($ult['valor']) > time() - 86400) { $guardar('odoo_clave_estado', 'ok'); return; }
+        // Las dos syncs (mayorista y minorista) pueden correr a la vez: solo una renueva
+        $lk = $db->query("SELECT GET_LOCK('odoo_clave_lock', 0) AS l")->fetch_assoc();
+        if (!$lk || $lk['l'] != 1) return;
 
         $nuevaExp = gmdate('Y-m-d H:i:s', time() + ODOO_CLAVE_DIAS * 86400);
         $nueva = odoo_call('res.users.apikeys', 'generate', [
@@ -157,8 +321,12 @@ function odoo_gestionar_clave($db, $renovar) {
         $guardar('odoo_clave_expira', $nuevaExp);
         $guardar('odoo_clave_renovada', date('Y-m-d H:i:s'));
         $guardar('odoo_clave_estado', 'renovada automáticamente');
+        alerta_recuperacion($db, 'clave_odoo', 'Clave de Odoo');
     } catch (Exception $e) {
         $guardar('odoo_clave_estado', 'ERROR: ' . substr($e->getMessage(), 0, 200));
+        if ($renovar && $leido) alerta_falla($db, 'clave_odoo', 'Clave de Odoo', 'No se pudo renovar la clave de Odoo: ' . substr($e->getMessage(), 0, 200), 1440);
+    } finally {
+        $db->query("SELECT RELEASE_LOCK('odoo_clave_lock')");
     }
 }
 
@@ -306,6 +474,41 @@ function odoo_fetch_foto($codigo) {
     } catch (Exception $e) {
         return null;
     }
+}
+
+// TODAS las fotos de un producto desde Odoo (principal + galería), ya procesadas para WooCommerce.
+// Cualquier falla se saltea: nunca frena el alta del producto.
+function odoo_fetch_todas_fotos($codigo) {
+    $binarios = [];
+    try {
+        $r = odoo_call('product.template', 'search_read', [
+            'domain' => [['default_code', '=', $codigo]],
+            'fields' => ['image_1920'],
+            'limit' => 1,
+        ]);
+        if (!$r) return [];
+        $crudas = [];
+        if (!empty($r[0]['image_1920'])) $crudas[] = $r[0]['image_1920'];
+        try {
+            $extra = odoo_call('product.image', 'search_read', [
+                'domain' => [['product_tmpl_id', '=', $r[0]['id']]],
+                'fields' => ['image_1920', 'sequence'],
+                'order' => 'sequence, id',
+            ]);
+            foreach ($extra as $e) if (!empty($e['image_1920'])) $crudas[] = $e['image_1920'];
+        } catch (Exception $e) { /* sin galería: se usa solo la principal */ }
+        foreach ($crudas as $b64) {
+            try {
+                $proc = woo_procesar_imagen_bytes(base64_decode($b64));
+                if ($proc) $binarios[] = $proc;
+            } catch (Exception $e) { }
+        }
+    } catch (Exception $e) { }
+    return $binarios;
+}
+
+function sync_fetch_todas_fotos($ctx, $codigo) {
+    return $ctx['fuente'] === 'odoo' ? odoo_fetch_todas_fotos($codigo) : manager_fetch_todas_fotos($ctx['token'], $codigo);
 }
 
 function sync_fetch_marca($ctx, $marca) {
@@ -589,7 +792,10 @@ function manager_sync_aplicar($db, $diff, $modo, $runId, $ctx) {
         }
         $stmt = $db->prepare("UPDATE productos SET descripcion=?,categoria=?,precio_mayorista=?,pvp=?,estado=? WHERE id=?");
         $stmt->bind_param('ssddsi', $it['descripcion'], $it['categoria'], $it['precio_mayorista'], $it['pvp'], $it['estado'], $it['id']);
-        if ($stmt->execute()) $actualizados++;
+        if ($stmt->execute()) {
+            $actualizados++;
+            sync_registrar_cambio($db, $runId, 'mayorista', $it['codigo'], $it['descripcion'], 'actualizado', $prev ? sync_detalle_mayorista($prev, $it) : '');
+        }
     }
 
     foreach ($diff['nuevos'] as $it) {
@@ -609,11 +815,17 @@ function manager_sync_aplicar($db, $diff, $modo, $runId, $ctx) {
             $o = 0; $multiplo = 1;
             $stmt = $db->prepare("INSERT INTO productos (codigo,descripcion,categoria,precio_mayorista,pvp,estado,orden,multiplo,codigo_barras,foto) VALUES (?,?,?,?,?,?,?,?,?,?)");
             $stmt->bind_param('sssddsiiss', $it['codigo'], $it['descripcion'], $it['categoria'], $it['precio_mayorista'], $it['pvp'], $it['estado'], $o, $multiplo, $it['codigo_barras'], $foto);
-            if ($stmt->execute()) $nuevosCreados++;
+            if ($stmt->execute()) {
+                $nuevosCreados++;
+                sync_registrar_cambio($db, $runId, 'mayorista', $it['codigo'], $it['descripcion'], 'nuevo', 'alta · ' . $it['categoria'] . ' · ' . $it['estado'] . ' · mayorista ' . sync_fmt_num($it['precio_mayorista']) . ' · PVP ' . sync_fmt_num($it['pvp']));
+            }
         } else {
             $stmt = $db->prepare("INSERT INTO manager_sync_pendientes (codigo,descripcion,categoria,precio_mayorista,pvp,estado,codigo_barras,marca_manager,rubro_manager) VALUES (?,?,?,?,?,?,?,?,?)");
             $stmt->bind_param('sssddssss', $it['codigo'], $it['descripcion'], $it['categoria'], $it['precio_mayorista'], $it['pvp'], $it['estado'], $it['codigo_barras'], $it['marca_manager'], $it['rubro_manager']);
-            if ($stmt->execute()) $nuevosPendientes++;
+            if ($stmt->execute()) {
+                $nuevosPendientes++;
+                sync_registrar_cambio($db, $runId, 'mayorista', $it['codigo'], $it['descripcion'], 'pendiente', 'producto nuevo esperando tu aprobación (Pendientes Manager)');
+            }
         }
     }
 
@@ -885,7 +1097,26 @@ function woo_recalcular_precio_promocional($regularActual, $saleActual, $regular
 // los artículos de la marca + todos los precios de la lista para esa marca),
 // mismo patrón eficiente que ya usa manager_fetch_marca (nada de consultar
 // precio artículo por artículo).
-function woo_fetch_travelblue($token) {
+function woo_fetch_travelblue_odoo() {
+    $items = [];
+    foreach (odoo_fetch_marca(WOO_MARCA) as $a) {
+        if (!woo_es_vendible($a['rubro_manager'] ?? '')) continue;
+        $items[$a['codigo']] = [
+            'codigo' => $a['codigo'],
+            'descripcion' => $a['descripcion'],
+            'categoria' => woo_categoria($a['rubro_manager'] ?? ''),
+            'stock_status' => $a['estado'] === 'DISPONIBLE' ? 'instock' : 'outofstock',
+            'codigo_barras' => $a['codigo_barras'] ?? '',
+            // Público General (lista 5 de Odoo sin IVA x 1,21), redondeado a peso entero como con Manager
+            'precio' => $a['pvp'] !== null ? (string) round($a['pvp']) : null,
+        ];
+    }
+    return array_values($items);
+}
+
+function woo_fetch_travelblue($ctx) {
+    if ($ctx['fuente'] === 'odoo') return woo_fetch_travelblue_odoo();
+    $token = $ctx['token'];
     $articulos = manager_call($token, '/Api/articulo/GetDTArticulos', [
         'DTRequest' => ['draw' => 1, 'order' => [], 'start' => 0, 'length' => 5000],
         'DefinicionTablaFiltros' => false,
@@ -1068,8 +1299,8 @@ function woo_calcular_diff($items, $indiceWoo, $categoriasWoo) {
 // para el catálogo real de hoy) en vez de consultar articulo por articulo
 // (~160 llamadas, como se hacía antes de la optimización del 07/09/2026)
 // y despues compara todo en memoria, sin mas llamadas de red.
-function woo_sync_diff($token) {
-    $items = woo_fetch_travelblue($token);
+function woo_sync_diff($ctx) {
+    $items = woo_fetch_travelblue($ctx);
     $categoriasWoo = woo_list_categories();
     $indiceWoo = woo_indexar_productos();
     return woo_calcular_diff($items, $indiceWoo, $categoriasWoo);
@@ -1080,7 +1311,7 @@ function woo_sync_diff($token) {
 // (status=draft), así que la revisión humana ya está garantizada por eso — no
 // hace falta una aprobación aparte. Por eso solo hay 2 modos (manual/automático,
 // confirmado con Mauricio 07/09/2026), no 3.
-function woo_sync_aplicar($db, $diff, $modo, $runId, $token) {
+function woo_sync_aplicar($db, $diff, $modo, $runId, $ctx) {
     $actualizados = 0; $nuevosCreados = 0; $errores = [];
 
     foreach ($diff['actualiza'] as $it) {
@@ -1102,6 +1333,7 @@ function woo_sync_aplicar($db, $diff, $modo, $runId, $token) {
                 woo_update_product($it['id'], $payload);
             }
             $actualizados++;
+            sync_registrar_cambio($db, $runId, 'minorista', $it['codigo'], $it['nombre'] ?? '', 'actualizado', sync_detalle_woo($it['cambios']));
         } catch (Exception $e) {
             $errores[] = ['codigo' => $it['codigo'], 'motivo' => $e->getMessage()];
         }
@@ -1133,7 +1365,7 @@ function woo_sync_aplicar($db, $diff, $modo, $runId, $token) {
         // Mauricio 07/09/2026) a la biblioteca de medios de WordPress antes de
         // crear el producto, para poder referenciarlas por ID. Una foto que
         // falla no frena el alta -- se crea igual con las que sí subieron.
-        $fotos = manager_fetch_todas_fotos($token, $it['codigo']);
+        $fotos = sync_fetch_todas_fotos($ctx, $it['codigo']);
         $imagenes = [];
         foreach ($fotos as $i => $binario) {
             try {
@@ -1146,6 +1378,7 @@ function woo_sync_aplicar($db, $diff, $modo, $runId, $token) {
         try {
             woo_create_product($payload);
             $nuevosCreados++;
+            sync_registrar_cambio($db, $runId, 'minorista', $it['codigo'], $it['descripcion'], 'nuevo', 'alta como borrador · ' . ($it['precio'] !== null ? sync_fmt_num($it['precio']) : 'sin precio') . ' · ' . count($imagenes) . ' foto(s)');
         } catch (Exception $e) {
             $errores[] = ['codigo' => $it['codigo'], 'motivo' => $e->getMessage()];
         }
@@ -1323,6 +1556,20 @@ function setupDB($db) {
         nuevos INT DEFAULT 0,
         created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
         INDEX idx_run_id (run_id)
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4");
+
+    // Historial de lo que cambió cada sync (mayorista y minorista), visible en Configuración → Sincronización
+    $db->query("CREATE TABLE IF NOT EXISTS sync_cambios (
+        id INT AUTO_INCREMENT PRIMARY KEY,
+        run_id VARCHAR(50),
+        origen VARCHAR(12) NOT NULL,
+        codigo VARCHAR(50) NOT NULL,
+        descripcion VARCHAR(255),
+        accion VARCHAR(12) NOT NULL,
+        detalle VARCHAR(500),
+        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+        INDEX idx_created (created_at),
+        INDEX idx_run (run_id)
     ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4");
 
     // ── Sync minorista con WooCommerce (travelblue.com.ar) ───────────────
@@ -1954,10 +2201,23 @@ switch ($action) {
             $diff = manager_sync_diff($db, $ctx);
             $runId = 'sync_' . date('Ymd_His') . '_' . substr(uniqid(), -4);
             $resumen = manager_sync_aplicar($db, $diff, $modo, $runId, $ctx);
-            // El cron corre seguido: no dejar crecer el log para siempre (solo se lee la última corrida)
+            // El cron corre seguido: no dejar crecer los logs para siempre
             $db->query("DELETE FROM manager_sync_log WHERE created_at < DATE_SUB(NOW(), INTERVAL 30 DAY)");
+            $db->query("DELETE FROM sync_cambios WHERE created_at < DATE_SUB(NOW(), INTERVAL 60 DAY)");
+            // Falla parcial (una marca no se pudo leer) → aviso; todo bien → "recuperado" si había una falla avisada
+            $fallas = [];
+            foreach ($diff['por_marca'] as $m => $r) if (!$r['ok']) $fallas[] = "$m: " . $r['mensaje'];
+            if ($fallas) alerta_falla($db, 'mayorista', 'Sincronización mayorista (' . $ctx['fuente'] . ')', implode(' | ', $fallas));
+            else alerta_recuperacion($db, 'mayorista', 'Sincronización mayorista');
             echo json_encode(['ok' => true, 'modo' => $modo, 'fuente' => $ctx['fuente'], 'run_id' => $runId, 'por_marca' => $diff['por_marca']] + $resumen);
         } catch (Exception $e) {
+            // Queda en el historial (fila GENERAL) y avisa por WhatsApp
+            $rid = 'sync_' . date('Ymd_His') . '_err';
+            $msg = mb_substr($e->getMessage(), 0, 250);
+            $lg = $db->prepare("INSERT INTO manager_sync_log (run_id, marca, ok, mensaje, actualizados, nuevos) VALUES (?, 'GENERAL', 0, ?, 0, 0)");
+            $lg->bind_param('ss', $rid, $msg);
+            $lg->execute();
+            alerta_falla($db, 'mayorista', 'Sincronización mayorista', $e->getMessage());
             http_response_code(500);
             echo json_encode(['error' => $e->getMessage()]);
         } finally {
@@ -2027,6 +2287,64 @@ switch ($action) {
         echo json_encode(['ok' => true, 'eliminados' => $stmt->affected_rows]);
         break;
 
+    // Historial para ver "a simple vista" qué cambió y si algo falló: últimas corridas de ambas syncs
+    // (solo las que cambiaron algo o fallaron, más el latido de la última de cada una) y los últimos cambios.
+    case 'sync_historial':
+        $data = json_decode(file_get_contents('php://input'), true);
+        checkAuth($data);
+        $corridas = [];
+        $r = $db->query("SELECT run_id, MIN(created_at) AS fecha, MIN(ok) AS ok, SUM(actualizados) AS act, SUM(nuevos) AS nue,
+                GROUP_CONCAT(IF(mensaje IS NOT NULL AND mensaje<>'', CONCAT(marca, ': ', mensaje), NULL) SEPARATOR ' | ') AS msg
+            FROM manager_sync_log GROUP BY run_id ORDER BY fecha DESC LIMIT 60");
+        if ($r) while ($row = $r->fetch_assoc()) $corridas[] = ['origen' => 'mayorista'] + $row;
+        $r = $db->query("SELECT run_id, created_at AS fecha, ok, actualizados AS act, nuevos AS nue, mensaje AS msg FROM woo_sync_log ORDER BY created_at DESC LIMIT 60");
+        if ($r) while ($row = $r->fetch_assoc()) $corridas[] = ['origen' => 'minorista'] + $row;
+        usort($corridas, function ($a, $b) { return strcmp($b['fecha'], $a['fecha']); });
+        $ultima = ['mayorista' => null, 'minorista' => null];
+        $relevantes = [];
+        foreach ($corridas as $c) {
+            if ($ultima[$c['origen']] === null) $ultima[$c['origen']] = $c;
+            if ($c['ok'] == 0 || $c['act'] > 0 || $c['nue'] > 0) $relevantes[] = $c;
+        }
+        $cambios = [];
+        $r = $db->query("SELECT run_id, origen, codigo, descripcion, accion, detalle, created_at FROM sync_cambios ORDER BY id DESC LIMIT 60");
+        if ($r) while ($row = $r->fetch_assoc()) $cambios[] = $row;
+        echo json_encode(['ok' => true, 'ultima' => $ultima, 'corridas' => array_slice($relevantes, 0, 15), 'cambios' => $cambios,
+            'whatsapp_configurado' => wa_configurado(), 'whatsapp_credenciales' => wa_credenciales(), 'wa_destino' => wa_destino()]);
+        break;
+
+    // Número al que llegan los avisos por WhatsApp (se edita desde el admin). Vacío = vuelve al de db.php.
+    case 'wa_config_set':
+        $data = json_decode(file_get_contents('php://input'), true);
+        checkAuth($data);
+        $n = preg_replace('/\D/', '', (string)($data['valor'] ?? ''));
+        if ($n !== '' && (strlen($n) < 8 || strlen($n) > 15)) {
+            http_response_code(400);
+            die(json_encode(['error' => 'Número inválido: solo dígitos, con código de país y de área (ej. 5491122334455)']));
+        }
+        if ($n === '') {
+            $db->query("DELETE FROM config WHERE clave='wa_destino'");
+        } else {
+            $st = $db->prepare("INSERT INTO config (clave, valor) VALUES ('wa_destino', ?) ON DUPLICATE KEY UPDATE valor=?");
+            $st->bind_param('ss', $n, $n);
+            $st->execute();
+        }
+        echo json_encode(['ok' => true, 'wa_destino' => wa_destino()]);
+        break;
+
+    case 'wa_probar':
+        $data = json_decode(file_get_contents('php://input'), true);
+        checkAuth($data);
+        if (!wa_credenciales()) { http_response_code(400); die(json_encode(['error' => 'Faltan ULTRAMSG_INSTANCE y ULTRAMSG_TOKEN en el db.php del servidor'])); }
+        if (wa_destino() === '') { http_response_code(400); die(json_encode(['error' => 'Cargá primero el número al que avisar'])); }
+        if (wa_notificar('✅ Prueba de avisos del catálogo Travel Blue: si leés esto, los avisos de falla de las sincronizaciones llegan a este número.')) {
+            echo json_encode(['ok' => true]);
+        } else {
+            http_response_code(502);
+            echo json_encode(['error' => 'Ultramsg no aceptó el mensaje (revisá instancia, token y que el WhatsApp de la instancia esté conectado)']);
+        }
+        break;
+
     case 'manager_sync_log_ultimo':
         $data = json_decode(file_get_contents('php://input'), true);
         checkAuth($data);
@@ -2048,6 +2366,7 @@ switch ($action) {
         $fuenteInfo['odoo_clave_expira'] = ($ck['odoo_clave_expira'] ?? '') !== '' ? $ck['odoo_clave_expira'] : null;
         $fuenteInfo['odoo_clave_estado'] = $ck['odoo_clave_estado'] ?? null;
         $fuenteInfo['odoo_clave_renovada'] = $ck['odoo_clave_renovada'] ?? null;
+        $fuenteInfo['whatsapp_configurado'] = wa_configurado();
         // Con el cron corriendo seguido, la última corrida casi siempre es "sin cambios" y no tiene
         // nada para deshacer: el botón Deshacer apunta a la última corrida que SÍ cambió algo.
         $conCambios = $db->query("SELECT import_id, MIN(created_at) AS creado FROM import_snapshots WHERE import_id LIKE 'sync\_%' GROUP BY import_id ORDER BY creado DESC LIMIT 1")->fetch_assoc();
@@ -2133,8 +2452,8 @@ switch ($action) {
         checkAuth($data);
         $indiceWoo = $data['indice'] ?? [];
         try {
-            $token = manager_login();
-            $items = woo_fetch_travelblue($token);
+            $ctx = sync_contexto($db, 'leer');
+            $items = woo_fetch_travelblue($ctx);
             $categoriasWoo = woo_list_categories();
             $diff = woo_calcular_diff($items, $indiceWoo, $categoriasWoo);
             echo json_encode(['ok' => true] + $diff);
@@ -2155,8 +2474,8 @@ switch ($action) {
         $data = json_decode(file_get_contents('php://input'), true);
         checkAuth($data);
         try {
-            $token = manager_login();
-            $diff = woo_sync_diff($token);
+            $ctx = sync_contexto($db, 'leer');
+            $diff = woo_sync_diff($ctx);
             echo json_encode(['ok' => true] + $diff);
         } catch (Exception $e) {
             http_response_code(500);
@@ -2177,8 +2496,8 @@ switch ($action) {
         try {
             $modoRow = $db->query("SELECT valor FROM config WHERE clave='woo_sync_mode'")->fetch_assoc();
             $modo = $modoRow ? $modoRow['valor'] : 'manual';
-            $token = manager_login();
-            $diff = woo_sync_diff($token);
+            $ctx = sync_contexto($db, 'renovar');
+            $diff = woo_sync_diff($ctx);
 
             // codigos_incluir: igual que manager_sync_apply, permite destildar
             // filas puntuales del preview antes de confirmar.
@@ -2193,7 +2512,7 @@ switch ($action) {
             }
 
             $runId = 'woosync_' . date('Ymd_His') . '_' . substr(uniqid(), -4);
-            $resumen = woo_sync_aplicar($db, $diff, $modo, $runId, $token);
+            $resumen = woo_sync_aplicar($db, $diff, $modo, $runId, $ctx);
             echo json_encode(['ok' => true, 'modo' => $modo, 'run_id' => $runId] + $resumen);
         } catch (Exception $e) {
             http_response_code(500);
@@ -2225,13 +2544,13 @@ switch ($action) {
         try {
             $modoRow = $db->query("SELECT valor FROM config WHERE clave='woo_sync_mode'")->fetch_assoc();
             $modo = $modoRow ? $modoRow['valor'] : 'manual';
-            $token = manager_login(); // solo para fotos de altas nuevas
+            $ctx = sync_contexto($db, 'renovar'); // fuente (Odoo/Manager) y fotos de altas nuevas
             $diff = [
                 'actualiza' => is_array($data['actualiza'] ?? null) ? $data['actualiza'] : [],
                 'nuevos' => is_array($data['nuevos'] ?? null) ? $data['nuevos'] : [],
             ];
             $runId = 'woosync_' . date('Ymd_His') . '_' . substr(uniqid(), -4);
-            $resumen = woo_sync_aplicar($db, $diff, $modo, $runId, $token);
+            $resumen = woo_sync_aplicar($db, $diff, $modo, $runId, $ctx);
             echo json_encode(['ok' => true, 'modo' => $modo, 'run_id' => $runId] + $resumen);
         } catch (Exception $e) {
             http_response_code(500);
@@ -2263,12 +2582,25 @@ switch ($action) {
             die(json_encode(['error' => 'Ya hay una sincronización minorista en curso']));
         }
         try {
-            $token = manager_login();
-            $diff = woo_sync_diff($token);
+            $ctx = sync_contexto($db, 'renovar');
+            $diff = woo_sync_diff($ctx);
             $runId = 'woosync_' . date('Ymd_His') . '_' . substr(uniqid(), -4);
-            $resumen = woo_sync_aplicar($db, $diff, $modo, $runId, $token);
-            echo json_encode(['ok' => true, 'modo' => $modo, 'run_id' => $runId] + $resumen);
+            $resumen = woo_sync_aplicar($db, $diff, $modo, $runId, $ctx);
+            $db->query("DELETE FROM woo_sync_log WHERE created_at < DATE_SUB(NOW(), INTERVAL 30 DAY)");
+            if (!empty($resumen['errores'])) {
+                $primeros = array_map(function ($e) { return $e['codigo'] . ': ' . mb_substr($e['motivo'], 0, 80); }, array_slice($resumen['errores'], 0, 3));
+                alerta_falla($db, 'minorista', 'Sincronización minorista (' . $ctx['fuente'] . ')', count($resumen['errores']) . ' error(es) al aplicar — ' . implode(' | ', $primeros));
+            } else {
+                alerta_recuperacion($db, 'minorista', 'Sincronización minorista');
+            }
+            echo json_encode(['ok' => true, 'modo' => $modo, 'fuente' => $ctx['fuente'], 'run_id' => $runId] + $resumen);
         } catch (Exception $e) {
+            $rid = 'woosync_' . date('Ymd_His') . '_err';
+            $msg = $e->getMessage();
+            $lg = $db->prepare("INSERT INTO woo_sync_log (run_id, ok, mensaje, actualizados, nuevos) VALUES (?, 0, ?, 0, 0)");
+            $lg->bind_param('ss', $rid, $msg);
+            $lg->execute();
+            alerta_falla($db, 'minorista', 'Sincronización minorista', $e->getMessage());
             http_response_code(500);
             echo json_encode(['error' => $e->getMessage()]);
         } finally {

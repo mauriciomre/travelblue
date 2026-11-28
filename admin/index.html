@@ -169,6 +169,14 @@
                             ><span class="si-label">Pendientes Manager</span
                             ><span id="pendMgrBadge" class="sidebar-badge" style="display:none">0</span>
                         </button>
+                        <button
+                            class="sidebar-item"
+                            data-section="sincronizacion"
+                            onclick="irASincronizacion()"
+                        >
+                            <span class="si-icon"><img src="https://cdn.jsdelivr.net/npm/lucide-static@0.462.0/icons/refresh-cw.svg" alt="" /></span
+                            ><span class="si-label">Sincronización</span>
+                        </button>
                     </div>
                     <div class="sidebar-group">
                         <button
@@ -644,20 +652,40 @@
 
                         <div class="cfg-tab-content" id="cfgTab-sync">
                             <div class="config-box" style="max-width:600px">
-                                <h3>🔄 Sincronización del catálogo mayorista</h3>
+                                <h3>Últimas modificaciones</h3>
+                                <div id="syncHeartbeat" style="display:flex;flex-direction:column;gap:4px;margin:8px 0 6px;font-size:12.5px"></div>
+                                <div id="syncWaNota" style="font-size:12px;color:var(--muted);margin-bottom:8px"></div>
+                                <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin-bottom:10px;font-size:13px">
+                                    <label for="waDestino"><strong>Avisar al WhatsApp:</strong></label>
+                                    <input id="waDestino" type="tel" inputmode="numeric" placeholder="5491122334455" style="flex:1 1 150px;min-width:0;max-width:220px;padding:6px 10px;border:1.5px solid var(--border);border-radius:8px;font-size:13px" />
+                                    <button class="btn btn-primary" onclick="guardarWaDestino()">Guardar</button>
+                                    <button class="btn" onclick="probarWa()" style="border:1.5px solid var(--border)">Enviar prueba</button>
+                                </div>
+                                <div id="syncHistorial" style="max-height:340px;overflow:auto;border:1px solid var(--border);border-radius:8px;font-size:12.5px"></div>
+                            </div>
+
+                            <div class="config-box" style="max-width:600px;margin-top:20px">
+                                <h3>Fuente de datos</h3>
                                 <p style="font-size:13px;color:var(--muted);margin-bottom:12px">
-                                    Trae precio, estado y productos nuevos de Travel Blue, Anomeo y Slooth.
-                                    Elegí de dónde y cómo se aplican los cambios.
+                                    De dónde leen las dos sincronizaciones (mayorista y minorista).
                                 </p>
                                 <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:12px;font-size:13px">
-                                    <label for="syncFuente"><strong>Fuente de datos:</strong></label>
+                                    <label for="syncFuente"><strong>Fuente:</strong></label>
                                     <select id="syncFuente" onchange="setSyncFuente(this.value)" style="padding:6px 10px;border:1.5px solid var(--border);border-radius:8px;font-size:13px">
                                         <option value="odoo">Odoo (recomendado)</option>
                                         <option value="manager">Manager</option>
                                     </select>
                                     <span id="syncFuenteNota" style="font-size:12px;color:var(--muted)"></span>
                                 </div>
-                                <div id="syncClaveAviso" style="display:none;font-size:12px;margin:-4px 0 12px"></div>
+                                <div id="syncClaveAviso" style="display:none;font-size:12px"></div>
+                            </div>
+
+                            <div class="config-box" style="max-width:600px;margin-top:20px">
+                                <h3>🔄 Sincronización del catálogo mayorista</h3>
+                                <p style="font-size:13px;color:var(--muted);margin-bottom:12px">
+                                    Trae precio, estado y productos nuevos de Travel Blue, Anomeo y Slooth.
+                                    Elegí cómo se aplican los cambios.
+                                </p>
                                 <div style="display:flex;flex-direction:column;gap:8px;margin-bottom:14px">
                                     <label style="display:flex;align-items:flex-start;gap:8px;font-size:13px;cursor:pointer">
                                         <input type="radio" name="syncMode" value="manual" onchange="setSyncMode(this.value)" style="margin-top:2px" />
@@ -681,8 +709,8 @@
                             <div class="config-box" style="max-width:600px;margin-top:20px">
                                 <h3>🛍️ Sincronización minorista (WooCommerce)</h3>
                                 <p style="font-size:13px;color:var(--muted);margin-bottom:12px">
-                                    Trae precio (Público General), disponibilidad y altas nuevas desde Manager2Max
-                                    hacia travelblue.com.ar (solo marca Travel Blue). Las altas nuevas siempre quedan
+                                    Trae precio (Público General), disponibilidad y altas nuevas desde la fuente de datos elegida arriba
+                                    (Odoo o Manager2Max) hacia travelblue.com.ar (solo marca Travel Blue). Las altas nuevas siempre quedan
                                     como borrador — nunca se publican solas.
                                 </p>
                                 <div style="display:flex;flex-direction:column;gap:8px;margin-bottom:14px">
@@ -1627,7 +1655,7 @@
         </div>
 
         <script src="https://cdnjs.cloudflare.com/ajax/libs/xlsx/0.18.5/xlsx.full.min.js"></script>
-        <script src="../assets/js/admin.js?v=20261128"></script>
+        <script src="../assets/js/admin.js?v=20261128d"></script>
         <script>
             var DATA_INICIAL = [
                 {

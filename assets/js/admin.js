@@ -355,7 +355,18 @@ function showSection(s, btn) {
     if (s === "pedidos") loadPedidos();
     if (s === "clientes") loadClientes();
     if (s === "pendientesManager") loadPendientesManager();
-    if (s === "configuracion") { loadSyncStatus(); loadWooSyncStatus(); }
+    if (s === "configuracion") { loadSyncStatus(); loadWooSyncStatus(); loadSyncHistorial(); }
+}
+
+// Atajo de la sidebar: abre Configuración directamente en la pestaña Sincronización
+function irASincronizacion() {
+    showSection("configuracion");
+    var tab = Array.prototype.find.call(document.querySelectorAll(".cfg-tab"), function (b) {
+        return (b.getAttribute("onclick") || "").indexOf("'sync'") !== -1;
+    });
+    if (tab) showCfgTab("sync", tab);
+    document.querySelectorAll(".sidebar-item").forEach(function (el) { el.classList.remove("on"); });
+    document.querySelectorAll('.sidebar-item[data-section="sincronizacion"]').forEach(function (el) { el.classList.add("on"); });
 }
 
 // ── CONFIGURACIÓN ─────────────────────────────────────────────────────────────
@@ -3468,6 +3479,7 @@ async function loadSyncStatus() {
                 : "";
         }
         renderClaveOdooAviso(json);
+        loadSyncHistorial();
         var line = document.getElementById("syncStatusLine");
         if (!line) return;
         if (!json.run_id) {
@@ -3491,6 +3503,131 @@ async function loadSyncStatus() {
         }
         line.innerHTML = "Última sync: " + fechaStr + fuenteTxt + " — " + partes.join(", ") + btnDeshacer;
     } catch (e) {}
+}
+
+// ── Historial de modificaciones de las sincronizaciones (mayorista + minorista) ──
+var _syncHistTimer = null;
+function loadSyncHistorial() {
+    clearTimeout(_syncHistTimer);
+    _syncHistTimer = setTimeout(cargarSyncHistorial, 300);
+}
+
+function _syncFecha(s) {
+    var d = new Date(String(s).replace(" ", "T"));
+    return d.toLocaleDateString("es-AR", { day: "2-digit", month: "2-digit" }) + " " +
+        d.getHours().toString().padStart(2, "0") + ":" + d.getMinutes().toString().padStart(2, "0");
+}
+
+function _syncEl(tag, estilo, texto) {
+    var e = document.createElement(tag);
+    if (estilo) e.style.cssText = estilo;
+    if (texto != null) e.textContent = texto;
+    return e;
+}
+
+async function cargarSyncHistorial() {
+    var box = document.getElementById("syncHistorial");
+    if (!box) return;
+    try {
+        var res = await fetch(API + "?action=sync_historial", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ _user: authUser, _pass: authPass }),
+        });
+        var j = await res.json();
+        if (!j.ok) return;
+        var ROJO = "#c62828", VERDE = "#2e7d32";
+        var nombres = { mayorista: "Mayorista", minorista: "Minorista" };
+
+        // Latido: última corrida de cada sync, aunque no haya cambiado nada
+        var hb = document.getElementById("syncHeartbeat");
+        hb.textContent = "";
+        ["mayorista", "minorista"].forEach(function (o) {
+            var u = j.ultima[o], fila = _syncEl("div", "display:flex;gap:6px;flex-wrap:wrap;align-items:baseline");
+            fila.appendChild(_syncEl("strong", "", nombres[o] + ":"));
+            if (!u) {
+                fila.appendChild(_syncEl("span", "color:var(--muted)", "todavía no corrió"));
+            } else if (u.ok == 1) {
+                fila.appendChild(_syncEl("span", "color:" + VERDE + ";font-weight:700", "OK"));
+                fila.appendChild(_syncEl("span", "color:var(--muted)", "última corrida " + _syncFecha(u.fecha) +
+                    (u.act > 0 || u.nue > 0 ? " · " + u.act + " act., " + u.nue + " nuevos" : " · sin cambios")));
+            } else {
+                fila.appendChild(_syncEl("span", "color:" + ROJO + ";font-weight:700", "FALLÓ"));
+                fila.appendChild(_syncEl("span", "color:" + ROJO, _syncFecha(u.fecha) + (u.msg ? " — " + u.msg : "")));
+            }
+            hb.appendChild(fila);
+        });
+
+        var wa = document.getElementById("syncWaNota");
+        var inpWa = document.getElementById("waDestino");
+        if (inpWa && document.activeElement !== inpWa) inpWa.value = j.wa_destino || "";
+        wa.textContent = j.whatsapp_configurado
+            ? "Avisos por WhatsApp activos: si una sincronización falla te llega un mensaje (uno al empezar, recordatorio cada 30 min y otro al recuperarse)."
+            : (j.whatsapp_credenciales
+                ? "Avisos por WhatsApp sin número: cargá abajo el número al que avisar."
+                : "Avisos por WhatsApp NO configurados en el servidor: faltan ULTRAMSG_INSTANCE y ULTRAMSG_TOKEN en db.php.");
+        wa.style.color = j.whatsapp_configurado ? "var(--muted)" : "#b26a00";
+
+        // Línea de tiempo: fallas + cambios (más una fila resumen para corridas viejas sin detalle)
+        var conDetalle = {};
+        j.cambios.forEach(function (c) { conDetalle[c.run_id] = true; });
+        var items = [];
+        j.cambios.forEach(function (c) { items.push({ fecha: c.created_at, tipo: "cambio", c: c }); });
+        j.corridas.forEach(function (c) {
+            if (c.ok == 0) items.push({ fecha: c.fecha, tipo: "falla", c: c });
+            else if (!conDetalle[c.run_id]) items.push({ fecha: c.fecha, tipo: "resumen", c: c });
+        });
+        items.sort(function (a, b) { return a.fecha < b.fecha ? 1 : a.fecha > b.fecha ? -1 : 0; });
+
+        box.textContent = "";
+        if (!items.length) {
+            box.appendChild(_syncEl("div", "padding:12px;color:var(--muted)", "Todavía no hay modificaciones registradas."));
+            return;
+        }
+        items.slice(0, 80).forEach(function (it, i) {
+            var c = it.c;
+            var fila = _syncEl("div", "display:flex;gap:8px;flex-wrap:wrap;align-items:baseline;padding:7px 10px;" +
+                (i ? "border-top:1px solid var(--border);" : "") + (it.tipo === "falla" ? "background:#fdecea;" : ""));
+            fila.appendChild(_syncEl("span", "color:var(--muted);white-space:nowrap;min-width:78px", _syncFecha(it.fecha)));
+            fila.appendChild(_syncEl("span", "font-weight:700;min-width:70px", nombres[c.origen] || c.origen));
+            var cuerpo = _syncEl("span", "flex:1 1 220px;min-width:0;overflow-wrap:anywhere");
+            if (it.tipo === "falla") {
+                cuerpo.style.color = ROJO;
+                cuerpo.textContent = "FALLÓ" + (c.msg ? " — " + c.msg : "");
+            } else if (it.tipo === "resumen") {
+                cuerpo.textContent = c.act + " actualizados, " + c.nue + " nuevos";
+            } else {
+                var etiqueta = { actualizado: "Actualizado", nuevo: "Alta", pendiente: "Pendiente" }[c.accion] || c.accion;
+                cuerpo.appendChild(_syncEl("strong", "", etiqueta + " " + c.codigo));
+                if (c.descripcion) cuerpo.appendChild(document.createTextNode(" " + c.descripcion));
+                if (c.detalle) cuerpo.appendChild(_syncEl("div", "color:var(--muted)", c.detalle));
+            }
+            fila.appendChild(cuerpo);
+            box.appendChild(fila);
+        });
+    } catch (e) {}
+}
+
+async function guardarWaDestino() {
+    var v = document.getElementById("waDestino").value.trim();
+    var res = await fetch(API + "?action=wa_config_set", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ _user: authUser, _pass: authPass, valor: v }),
+    });
+    var j = await res.json();
+    if (j.ok) { toast(v ? "Número de avisos guardado" : "Número borrado: se usa el del servidor (si hay)"); loadSyncHistorial(); }
+    else toast(j.error || "No se pudo guardar", "#c62828");
+}
+
+async function probarWa() {
+    var res = await fetch(API + "?action=wa_probar", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ _user: authUser, _pass: authPass }),
+    });
+    var j = await res.json();
+    toast(j.ok ? "Mensaje de prueba enviado: revisá tu WhatsApp" : (j.error || "No se pudo enviar"), j.ok ? undefined : "#c62828");
 }
 
 // Aviso de vencimiento de la clave de Odoo (la renueva sola el cron unos días antes; esto avisa si no pudo)
@@ -3885,6 +4022,7 @@ async function loadWooSyncStatus() {
         if (!json.ok) return;
         var radio = document.querySelector('input[name="wooSyncMode"][value="' + json.modo + '"]');
         if (radio) radio.checked = true;
+        loadSyncHistorial();
         var line = document.getElementById("wooSyncStatusLine");
         if (!line) return;
         if (!json.ultimo) {
