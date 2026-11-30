@@ -876,6 +876,13 @@ function woo_call($method, $path, $body = null, $query = null) {
     if ($err) throw new Exception("WooCommerce $method $path falló: $err");
     $data = json_decode($resp, true);
     if ($httpCode >= 400) throw new Exception("WooCommerce $method $path error $httpCode: " . ($data['message'] ?? $resp));
+    // Una respuesta 2xx que no es JSON (cuerpo vacío, HTML de caché, página de
+    // mantenimiento) NO es un éxito. Incidente 28/11/2026: la web devolvía HTTP 200
+    // con 0 bytes; json_decode daba null, el índice quedaba truncado, las "altas"
+    // se contaban como creadas sin existir y el panel mentía.
+    if ($data === null) {
+        throw new Exception("WooCommerce $method $path respondió $httpCode sin JSON válido (" . strlen((string)$resp) . " bytes)");
+    }
     return $data;
 }
 
@@ -1051,7 +1058,12 @@ function woo_producto_resumen($p) {
 
 function woo_update_product($id, $payload) { return woo_call('PUT', "/products/$id", $payload); }
 function woo_update_variation($parentId, $variationId, $payload) { return woo_call('PUT', "/products/$parentId/variations/$variationId", $payload); }
-function woo_create_product($payload) { return woo_call('POST', '/products', $payload); }
+function woo_create_product($payload) {
+    $r = woo_call('POST', '/products', $payload);
+    // Solo es un alta si WooCommerce devuelve el producto con su id.
+    if (!is_array($r) || empty($r['id'])) throw new Exception('WooCommerce POST /products no devolvió el producto creado');
+    return $r;
+}
 function woo_list_categories() {
     $categorias = [];
     $page = 1;
