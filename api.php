@@ -1324,7 +1324,7 @@ function woo_sync_diff($ctx) {
 // hace falta una aprobación aparte. Por eso solo hay 2 modos (manual/automático,
 // confirmado con Mauricio 07/09/2026), no 3.
 function woo_sync_aplicar($db, $diff, $modo, $runId, $ctx) {
-    $actualizados = 0; $nuevosCreados = 0; $errores = [];
+    $actualizados = 0; $nuevosCreados = 0; $errores = []; $altas = [];
 
     foreach ($diff['actualiza'] as $it) {
         $payload = [];
@@ -1390,6 +1390,7 @@ function woo_sync_aplicar($db, $diff, $modo, $runId, $ctx) {
         try {
             woo_create_product($payload);
             $nuevosCreados++;
+            $altas[] = ['codigo' => $it['codigo'], 'nombre' => $it['descripcion'], 'fotos' => count($imagenes)];
             sync_registrar_cambio($db, $runId, 'minorista', $it['codigo'], $it['descripcion'], 'nuevo', 'alta como borrador · ' . ($it['precio'] !== null ? sync_fmt_num($it['precio']) : 'sin precio') . ' · ' . count($imagenes) . ' foto(s)');
         } catch (Exception $e) {
             $errores[] = ['codigo' => $it['codigo'], 'motivo' => $e->getMessage()];
@@ -1402,7 +1403,23 @@ function woo_sync_aplicar($db, $diff, $modo, $runId, $ctx) {
     $log->bind_param('sisii', $runId, $ok, $mensaje, $actualizados, $nuevosCreados);
     $log->execute();
 
-    return ['actualizados' => $actualizados, 'nuevos_creados' => $nuevosCreados, 'errores' => $errores];
+    return ['actualizados' => $actualizados, 'nuevos_creados' => $nuevosCreados, 'errores' => $errores, 'altas' => $altas];
+}
+
+// Aviso por WhatsApp de los artículos que la sync minorista acaba de crear como borrador.
+// Se usa solo desde el cron (en el panel manual la persona ya ve el resultado). Nunca tira abajo al que llama.
+function alerta_altas_minorista($altas) {
+    try {
+        if (!$altas) return;
+        $n = count($altas);
+        $lineas = [];
+        foreach (array_slice($altas, 0, 10) as $a) {
+            $f = intval($a['fotos']);
+            $lineas[] = '• ' . $a['codigo'] . ' ' . mb_substr((string)$a['nombre'], 0, 50) . ($f === 0 ? ' (sin fotos)' : " ($f foto" . ($f === 1 ? '' : 's') . ')');
+        }
+        if ($n > 10) $lineas[] = '… y ' . ($n - 10) . ' más';
+        wa_notificar("🆕 Travel Blue minorista — $n artículo" . ($n === 1 ? '' : 's') . ' nuevo' . ($n === 1 ? '' : 's') . " en borrador:\n" . implode("\n", $lineas) . "\nRevisalos y publicalos en travelblue.com.ar/wp-admin → Productos → Borradores.");
+    } catch (Throwable $e) { }
 }
 
 function setupDB($db) {
@@ -2600,6 +2617,7 @@ switch ($action) {
             $runId = 'woosync_' . date('Ymd_His') . '_' . substr(uniqid(), -4);
             $resumen = woo_sync_aplicar($db, $diff, $modo, $runId, $ctx);
             $db->query("DELETE FROM woo_sync_log WHERE created_at < DATE_SUB(NOW(), INTERVAL 30 DAY)");
+            alerta_altas_minorista($resumen['altas'] ?? []);
             if (!empty($resumen['errores'])) {
                 $primeros = array_map(function ($e) { return $e['codigo'] . ': ' . mb_substr($e['motivo'], 0, 80); }, array_slice($resumen['errores'], 0, 3));
                 alerta_falla($db, 'minorista', 'Sincronización minorista (' . $ctx['fuente'] . ')', count($resumen['errores']) . ' error(es) al aplicar — ' . implode(' | ', $primeros));
