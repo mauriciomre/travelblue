@@ -858,6 +858,32 @@ define('WOO_MARCA', 'TRAVEL BLUE');
 define('WOO_LISTA_PRECIO', 1); // Público General
 define('WOO_RUBROS_EXCLUIDOS', ['EXHIBIDORES', 'CONCEPTOS']); // mobiliario de punto de venta / conceptos de facturación, no productos vendibles
 
+// Progreso de la corrida del cron minorista, para poder ver desde afuera si avanza, cuánto
+// tarda cada pedido a la tienda y dónde se corta (config.woo_run_estado, lo lee woo_sync_estado).
+// Solo se activa cuando el cron fijó $GLOBALS['woo_deadline']; nunca rompe la sync.
+function woo_progreso_guardar($estado) {
+    try {
+        $db = $GLOBALS['db'] ?? null;
+        if (!$db) return;
+        $v = json_encode($estado, JSON_UNESCAPED_UNICODE);
+        $st = $db->prepare("INSERT INTO config (clave, valor) VALUES ('woo_run_estado', ?) ON DUPLICATE KEY UPDATE valor=?");
+        $st->bind_param('ss', $v, $v);
+        $st->execute();
+    } catch (Throwable $e) { }
+}
+
+function woo_progreso_registrar($method, $path, $seg, $httpCode, $err) {
+    if (empty($GLOBALS['woo_deadline']) || !isset($GLOBALS['woo_estado'])) return;
+    $e = &$GLOBALS['woo_estado'];
+    $e['llamadas'] = ($e['llamadas'] ?? 0) + 1;
+    $e['seg_tienda'] = round(($e['seg_tienda'] ?? 0) + $seg, 1);
+    if ($seg > ($e['max_seg'] ?? 0)) { $e['max_seg'] = round($seg, 1); $e['max_en'] = "$method $path"; }
+    if ($err !== '' || $httpCode >= 400) { $e['errores'] = ($e['errores'] ?? 0) + 1; $e['ultimo_error'] = mb_substr(($err !== '' ? $err : "http $httpCode") . " en $method $path", 0, 160); }
+    $e['ultimo'] = "$method $path";
+    $e['actualizado'] = date('Y-m-d H:i:s');
+    woo_progreso_guardar($e);
+}
+
 function woo_call($method, $path, $body = null, $query = null) {
     $url = WOO_STORE_URL . '/wp-json/wc/v3' . $path;
     if ($query) $url .= '?' . http_build_query($query);
@@ -878,10 +904,12 @@ function woo_call($method, $path, $body = null, $query = null) {
         if ($body !== null) curl_setopt($ch, CURLOPT_POSTFIELDS, json_encode($body, JSON_UNESCAPED_UNICODE));
         curl_setopt($ch, CURLOPT_CONNECTTIMEOUT, 10);
         curl_setopt($ch, CURLOPT_TIMEOUT, 30);
+        $t0 = microtime(true);
         $resp = curl_exec($ch);
         $err = curl_error($ch);
         $httpCode = curl_getinfo($ch, CURLINFO_HTTP_CODE);
         curl_close($ch);
+        woo_progreso_registrar($method, $path, microtime(true) - $t0, $httpCode, $err);
         // Cortes transitorios de la tienda (SSL reseteado, 502/503/504, 429): esperar y reintentar.
         $transitorio = $err !== '' || in_array($httpCode, [429, 502, 503, 504, 520, 521, 522, 523, 524], true);
         if ($transitorio && $intento < $maxIntentos) { sleep($intento * 3); continue; }
@@ -2692,11 +2720,18 @@ switch ($action) {
         // candado ocupado). Si la corrida termina de cualquier forma sin cerrar, queda una falla.
         $GLOBALS['woo_deadline'] = time() + 540;
         $GLOBALS['woo_run_cerrado'] = false;
+        $GLOBALS['woo_estado'] = ['inicio' => date('Y-m-d H:i:s'), 'fase' => 'iniciando', 'llamadas' => 0];
+        woo_progreso_guardar($GLOBALS['woo_estado']);
         register_shutdown_function(function () use ($db) {
             if (!empty($GLOBALS['woo_run_cerrado'])) return;
             try {
                 $e = error_get_last();
-                $msg = 'La corrida del cron minorista se interrumpió sin terminar' . ($e ? ': ' . mb_substr($e['message'], 0, 200) : '');
+                $est = $GLOBALS['woo_estado'] ?? [];
+                $faseAntes = $est['fase'] ?? '?';
+                $est['fase'] = 'interrumpida'; $est['fin'] = date('Y-m-d H:i:s');
+                woo_progreso_guardar($est);
+                $fatal = $e && in_array($e['type'], [E_ERROR, E_PARSE, E_CORE_ERROR, E_COMPILE_ERROR, E_USER_ERROR], true);
+                $msg = 'La corrida del cron minorista se interrumpió sin terminar (' . ($est['llamadas'] ?? 0) . ' pedidos a la tienda, fase ' . $faseAntes . ($fatal ? ', ' . mb_substr($e['message'], 0, 160) : '') . ')';
                 $rid = 'woosync_' . date('Ymd_His') . '_err';
                 $lg = $db->prepare("INSERT INTO woo_sync_log (run_id, ok, mensaje, actualizados, nuevos) VALUES (?, 0, ?, 0, 0)");
                 $lg->bind_param('ss', $rid, $msg);
@@ -2705,11 +2740,16 @@ switch ($action) {
             } catch (Throwable $t) { }
         });
         try {
+            $GLOBALS['woo_estado']['fase'] = 'leyendo Odoo y la tienda';
             $ctx = sync_contexto($db, 'renovar');
             $diff = woo_sync_diff($ctx);
+            $GLOBALS['woo_estado']['fase'] = 'aplicando cambios (' . count($diff['actualiza']) . ' a actualizar, ' . count($diff['nuevos']) . ' nuevos)';
+            woo_progreso_guardar($GLOBALS['woo_estado']);
             $runId = 'woosync_' . date('Ymd_His') . '_' . substr(uniqid(), -4);
             $resumen = woo_sync_aplicar($db, $diff, $modo, $runId, $ctx);
             $GLOBALS['woo_run_cerrado'] = true;
+            $GLOBALS['woo_estado']['fase'] = 'terminada ok'; $GLOBALS['woo_estado']['fin'] = date('Y-m-d H:i:s');
+            woo_progreso_guardar($GLOBALS['woo_estado']);
             $db->query("DELETE FROM woo_sync_log WHERE created_at < DATE_SUB(NOW(), INTERVAL 30 DAY)");
             alerta_altas_minorista($resumen['altas'] ?? []);
             if (!empty($resumen['errores'])) {
@@ -2721,6 +2761,8 @@ switch ($action) {
             echo json_encode(['ok' => true, 'modo' => $modo, 'fuente' => $ctx['fuente'], 'run_id' => $runId] + $resumen);
         } catch (Exception $e) {
             $GLOBALS['woo_run_cerrado'] = true;
+            $GLOBALS['woo_estado']['fase'] = 'falló: ' . mb_substr($e->getMessage(), 0, 120); $GLOBALS['woo_estado']['fin'] = date('Y-m-d H:i:s');
+            woo_progreso_guardar($GLOBALS['woo_estado']);
             $rid = 'woosync_' . date('Ymd_His') . '_err';
             $msg = $e->getMessage();
             $lg = $db->prepare("INSERT INTO woo_sync_log (run_id, ok, mensaje, actualizados, nuevos) VALUES (?, 0, ?, 0, 0)");
@@ -2732,6 +2774,19 @@ switch ($action) {
         } finally {
             $db->query("SELECT RELEASE_LOCK('woo_sync_lock')");
         }
+        break;
+
+    // Estado de la última corrida del cron minorista (para diagnosticar sin entrar al servidor):
+    // mismo token que el cron. Solo lectura.
+    case 'woo_sync_estado':
+        $t = (string)($_GET['token'] ?? '');
+        if (!hash_equals(WOO_SYNC_TOKEN, $t) && !hash_equals(MANAGER_SYNC_TOKEN, $t)) {
+            http_response_code(401);
+            die(json_encode(['error' => 'Token inválido']));
+        }
+        $row = $db->query("SELECT valor FROM config WHERE clave='woo_run_estado'")->fetch_assoc();
+        $lk = $db->query("SELECT IS_FREE_LOCK('woo_sync_lock') AS libre")->fetch_assoc();
+        echo json_encode(['ok' => true, 'ahora' => date('Y-m-d H:i:s'), 'candado_libre' => !empty($lk['libre']), 'estado' => $row ? json_decode($row['valor'], true) : null], JSON_UNESCAPED_UNICODE);
         break;
 
     case 'woo_sync_log_ultimo':
