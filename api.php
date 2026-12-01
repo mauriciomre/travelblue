@@ -861,18 +861,32 @@ define('WOO_RUBROS_EXCLUIDOS', ['EXHIBIDORES', 'CONCEPTOS']); // mobiliario de p
 function woo_call($method, $path, $body = null, $query = null) {
     $url = WOO_STORE_URL . '/wp-json/wc/v3' . $path;
     if ($query) $url .= '?' . http_build_query($query);
-    $ch = curl_init($url);
-    curl_setopt($ch, CURLOPT_RETURNTRANSFER, true);
-    curl_setopt($ch, CURLOPT_CUSTOMREQUEST, $method);
-    curl_setopt($ch, CURLOPT_USERPWD, WOO_CONSUMER_KEY . ':' . WOO_CONSUMER_SECRET);
-    curl_setopt($ch, CURLOPT_HTTPHEADER, ['Content-Type: application/json; charset=utf-8']);
-    if ($body !== null) curl_setopt($ch, CURLOPT_POSTFIELDS, json_encode($body, JSON_UNESCAPED_UNICODE));
-    curl_setopt($ch, CURLOPT_CONNECTTIMEOUT, 10);
-    curl_setopt($ch, CURLOPT_TIMEOUT, 30);
-    $resp = curl_exec($ch);
-    $err = curl_error($ch);
-    $httpCode = curl_getinfo($ch, CURLINFO_HTTP_CODE);
-    curl_close($ch);
+    // Un POST (alta) NO se reintenta: si el primer intento llegó a crear el producto y solo
+    // se perdió la respuesta, reintentar duplicaría el alta. GET y PUT son idempotentes.
+    $maxIntentos = ($method === 'GET' || $method === 'PUT') ? 3 : 1;
+    for ($intento = 1; ; $intento++) {
+        // Tope de tiempo de toda la corrida (lo fija el cron): mejor una falla con aviso que
+        // una corrida colgada media hora reteniendo el candado y golpeando la tienda.
+        if (!empty($GLOBALS['woo_deadline']) && time() > $GLOBALS['woo_deadline']) {
+            throw new Exception('La sincronización minorista superó el tiempo máximo y se cortó (la tienda responde muy lento)');
+        }
+        $ch = curl_init($url);
+        curl_setopt($ch, CURLOPT_RETURNTRANSFER, true);
+        curl_setopt($ch, CURLOPT_CUSTOMREQUEST, $method);
+        curl_setopt($ch, CURLOPT_USERPWD, WOO_CONSUMER_KEY . ':' . WOO_CONSUMER_SECRET);
+        curl_setopt($ch, CURLOPT_HTTPHEADER, ['Content-Type: application/json; charset=utf-8']);
+        if ($body !== null) curl_setopt($ch, CURLOPT_POSTFIELDS, json_encode($body, JSON_UNESCAPED_UNICODE));
+        curl_setopt($ch, CURLOPT_CONNECTTIMEOUT, 10);
+        curl_setopt($ch, CURLOPT_TIMEOUT, 30);
+        $resp = curl_exec($ch);
+        $err = curl_error($ch);
+        $httpCode = curl_getinfo($ch, CURLINFO_HTTP_CODE);
+        curl_close($ch);
+        // Cortes transitorios de la tienda (SSL reseteado, 502/503/504, 429): esperar y reintentar.
+        $transitorio = $err !== '' || in_array($httpCode, [429, 502, 503, 504, 520, 521, 522, 523, 524], true);
+        if ($transitorio && $intento < $maxIntentos) { sleep($intento * 3); continue; }
+        break;
+    }
     if ($err) throw new Exception("WooCommerce $method $path falló: $err");
     $data = json_decode($resp, true);
     if ($httpCode >= 400) throw new Exception("WooCommerce $method $path error $httpCode: " . ($data['message'] ?? $resp));
@@ -1003,31 +1017,84 @@ function woo_indexar_productos() {
     // las variaciones -- para cualquier producto que no este 'publish' hay
     // que pedirlas igual, por las dudas (WooCommerce devuelve rapido un
     // array vacio para los que de verdad no tienen).
+    //
+    // Dos cambios del 01/12/2026 (la corrida automática cada 15 min no terminaba y la tienda
+    // devolvía 502/SSL cortado):
+    // 1) El índice guarda el RESUMEN (woo_producto_resumen), igual que el camino manual del
+    //    admin. Antes guardaba el objeto completo y woo_diff_item lee `ean_meta`, que solo existe
+    //    en el resumen: veía el EAN como "vacío" en cada artículo y mandaba un PUT por artículo
+    //    en cada corrida.
+    // 2) Las variaciones de cada producto se cachean en la base (woo_cache_variaciones), con la
+    //    fecha de modificación del producto como llave y un vencimiento escalonado (2 a 4 h).
+    //    Pasa de ~94 pedidos pesados a la tienda por corrida a los pocos que cambiaron.
+    global $db;
     $indice = [];
     $page = 1;
     while (true) {
         $lote = woo_call('GET', '/products', null, ['page' => $page, 'per_page' => 100, 'status' => 'any']);
         if (!$lote) break;
         foreach ($lote as $p) {
-            if (!empty($p['sku'])) $indice[$p['sku']] = $p;
+            if (!empty($p['sku'])) $indice[$p['sku']] = woo_producto_resumen($p);
             $puedeTenerVariaciones = ($p['type'] ?? '') === 'variable' || ($p['status'] ?? '') !== 'publish';
             if ($puedeTenerVariaciones) {
-                $vpage = 1;
-                while (true) {
-                    $variaciones = woo_call('GET', "/products/{$p['id']}/variations", null, ['page' => $vpage, 'per_page' => 100, 'status' => 'any']);
-                    if (!$variaciones) break;
-                    foreach ($variaciones as $v) {
-                        if (!empty($v['sku'])) $indice[$v['sku']] = $v;
+                $mod = (string)($p['date_modified_gmt'] ?? '');
+                $resumenes = $mod !== '' ? woo_cache_var_leer($db, $p['id'], $mod) : null;
+                if ($resumenes === null) {
+                    $resumenes = [];
+                    $vpage = 1;
+                    while (true) {
+                        $variaciones = woo_call('GET', "/products/{$p['id']}/variations", null, ['page' => $vpage, 'per_page' => 100, 'status' => 'any']);
+                        if (!$variaciones) break;
+                        foreach ($variaciones as $v) {
+                            if (!empty($v['sku'])) $resumenes[$v['sku']] = woo_producto_resumen($v);
+                        }
+                        if (count($variaciones) < 100) break;
+                        $vpage++;
                     }
-                    if (count($variaciones) < 100) break;
-                    $vpage++;
+                    if ($mod !== '') woo_cache_var_guardar($db, $p['id'], $mod, $resumenes);
                 }
+                foreach ($resumenes as $sku => $r) $indice[$sku] = $r;
             }
         }
         if (count($lote) < 100) break;
         $page++;
     }
     return $indice;
+}
+
+// Caché de variaciones por producto padre (ver woo_indexar_productos). Nunca rompe la sync:
+// si la base falla, simplemente no hay caché y se consulta la tienda como antes.
+function woo_cache_var_leer($db, $parentId, $mod) {
+    try {
+        $id = intval($parentId);
+        $st = $db->prepare("SELECT data FROM woo_cache_variaciones WHERE parent_id=? AND mod_gmt=? AND vence > NOW()");
+        $st->bind_param('is', $id, $mod);
+        $st->execute();
+        $row = $st->get_result()->fetch_assoc();
+        if (!$row) return null;
+        $d = json_decode($row['data'], true);
+        return is_array($d) ? $d : null;
+    } catch (Throwable $e) { return null; }
+}
+
+function woo_cache_var_guardar($db, $parentId, $mod, $resumenes) {
+    try {
+        $id = intval($parentId);
+        $json = json_encode($resumenes, JSON_UNESCAPED_UNICODE);
+        $min = random_int(120, 240); // escalonado: que no venzan todos juntos y vuelvan a pegar 94 pedidos de golpe
+        $st = $db->prepare("REPLACE INTO woo_cache_variaciones (parent_id, mod_gmt, data, vence) VALUES (?,?,?, DATE_ADD(NOW(), INTERVAL $min MINUTE))");
+        $st->bind_param('iss', $id, $mod, $json);
+        $st->execute();
+    } catch (Throwable $e) { }
+}
+
+function woo_cache_var_borrar($db, $parentId) {
+    try {
+        $id = intval($parentId);
+        $st = $db->prepare("DELETE FROM woo_cache_variaciones WHERE parent_id=?");
+        $st->bind_param('i', $id);
+        $st->execute();
+    } catch (Throwable $e) { }
 }
 
 // Solo los campos que realmente usa woo_diff_item -- para mandar el indice
@@ -1345,6 +1412,7 @@ function woo_sync_aplicar($db, $diff, $modo, $runId, $ctx) {
                 woo_update_product($it['id'], $payload);
             }
             $actualizados++;
+            woo_cache_var_borrar($db, $it['parent_id'] ?: $it['id']); // lo que acabamos de cambiar ya no es el de la caché
             sync_registrar_cambio($db, $runId, 'minorista', $it['codigo'], $it['nombre'] ?? '', 'actualizado', sync_detalle_woo($it['cambios']));
         } catch (Exception $e) {
             $errores[] = ['codigo' => $it['codigo'], 'motivo' => $e->getMessage()];
@@ -1613,6 +1681,14 @@ function setupDB($db) {
         nuevos INT DEFAULT 0,
         created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
         INDEX idx_run_id (run_id)
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4");
+
+    // Caché de variaciones de WooCommerce por producto padre (ver woo_indexar_productos).
+    $db->query("CREATE TABLE IF NOT EXISTS woo_cache_variaciones (
+        parent_id INT NOT NULL PRIMARY KEY,
+        mod_gmt VARCHAR(32) NOT NULL,
+        data MEDIUMTEXT NOT NULL,
+        vence DATETIME NOT NULL
     ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4");
 }
 
@@ -2611,11 +2687,29 @@ switch ($action) {
             http_response_code(409);
             die(json_encode(['error' => 'Ya hay una sincronización minorista en curso']));
         }
+        // Tope de 9 min por corrida y registro obligatorio: el 01/12/2026 se vio que corridas
+        // que morían a mitad de camino no dejaban ni fila ni aviso (solo se enteraba uno por el
+        // candado ocupado). Si la corrida termina de cualquier forma sin cerrar, queda una falla.
+        $GLOBALS['woo_deadline'] = time() + 540;
+        $GLOBALS['woo_run_cerrado'] = false;
+        register_shutdown_function(function () use ($db) {
+            if (!empty($GLOBALS['woo_run_cerrado'])) return;
+            try {
+                $e = error_get_last();
+                $msg = 'La corrida del cron minorista se interrumpió sin terminar' . ($e ? ': ' . mb_substr($e['message'], 0, 200) : '');
+                $rid = 'woosync_' . date('Ymd_His') . '_err';
+                $lg = $db->prepare("INSERT INTO woo_sync_log (run_id, ok, mensaje, actualizados, nuevos) VALUES (?, 0, ?, 0, 0)");
+                $lg->bind_param('ss', $rid, $msg);
+                $lg->execute();
+                alerta_falla($db, 'minorista', 'Sincronización minorista', $msg);
+            } catch (Throwable $t) { }
+        });
         try {
             $ctx = sync_contexto($db, 'renovar');
             $diff = woo_sync_diff($ctx);
             $runId = 'woosync_' . date('Ymd_His') . '_' . substr(uniqid(), -4);
             $resumen = woo_sync_aplicar($db, $diff, $modo, $runId, $ctx);
+            $GLOBALS['woo_run_cerrado'] = true;
             $db->query("DELETE FROM woo_sync_log WHERE created_at < DATE_SUB(NOW(), INTERVAL 30 DAY)");
             alerta_altas_minorista($resumen['altas'] ?? []);
             if (!empty($resumen['errores'])) {
@@ -2626,6 +2720,7 @@ switch ($action) {
             }
             echo json_encode(['ok' => true, 'modo' => $modo, 'fuente' => $ctx['fuente'], 'run_id' => $runId] + $resumen);
         } catch (Exception $e) {
+            $GLOBALS['woo_run_cerrado'] = true;
             $rid = 'woosync_' . date('Ymd_His') . '_err';
             $msg = $e->getMessage();
             $lg = $db->prepare("INSERT INTO woo_sync_log (run_id, ok, mensaje, actualizados, nuevos) VALUES (?, 0, ?, 0, 0)");
