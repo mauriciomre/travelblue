@@ -859,15 +859,17 @@ define('WOO_LISTA_PRECIO', 1); // Público General
 define('WOO_RUBROS_EXCLUIDOS', ['EXHIBIDORES', 'CONCEPTOS']); // mobiliario de punto de venta / conceptos de facturación, no productos vendibles
 
 // Progreso de la corrida del cron minorista, para poder ver desde afuera si avanza, cuánto
-// tarda cada pedido a la tienda y dónde se corta (config.woo_run_estado, lo lee woo_sync_estado).
+// tarda cada pedido a la tienda y dónde se corta (woo_indice_cache, clave 'estado'; lo leen woo_sync_estado y woo_sync_log_ultimo).
 // Solo se activa cuando el cron fijó $GLOBALS['woo_deadline']; nunca rompe la sync.
 function woo_progreso_guardar($estado) {
     try {
         $db = $GLOBALS['db'] ?? null;
         if (!$db) return;
         $v = json_encode($estado, JSON_UNESCAPED_UNICODE);
-        $st = $db->prepare("INSERT INTO config (clave, valor) VALUES ('woo_run_estado', ?) ON DUPLICATE KEY UPDATE valor=?");
-        $st->bind_param('ss', $v, $v);
+        // En woo_indice_cache (LONGTEXT) y no en config: config.valor es VARCHAR(255) y el estado
+        // (con el modo del índice y el último error) se pasa de ese largo y quedaba cortado.
+        $st = $db->prepare("INSERT INTO woo_indice_cache (clave, data, hasta, completo) VALUES ('estado', ?, '', NOW()) ON DUPLICATE KEY UPDATE data=VALUES(data)");
+        $st->bind_param('s', $v);
         $st->execute();
     } catch (Throwable $e) { }
 }
@@ -2920,7 +2922,7 @@ switch ($action) {
             http_response_code(401);
             die(json_encode(['error' => 'Token inválido']));
         }
-        $row = $db->query("SELECT valor FROM config WHERE clave='woo_run_estado'")->fetch_assoc();
+        $row = $db->query("SELECT data AS valor FROM woo_indice_cache WHERE clave='estado'")->fetch_assoc();
         $lk = $db->query("SELECT IS_FREE_LOCK('woo_sync_lock') AS libre")->fetch_assoc();
         echo json_encode(['ok' => true, 'ahora' => date('Y-m-d H:i:s'), 'candado_libre' => !empty($lk['libre']), 'estado' => $row ? json_decode($row['valor'], true) : null], JSON_UNESCAPED_UNICODE);
         break;
@@ -2932,7 +2934,7 @@ switch ($action) {
         $modo = $modoRow ? $modoRow['valor'] : 'manual';
         $ultimo = $db->query("SELECT * FROM woo_sync_log ORDER BY created_at DESC LIMIT 1")->fetch_assoc();
         // Progreso de la última corrida del cron (modo del índice, pedidos a la tienda, tiempos).
-        $estRow = $db->query("SELECT valor FROM config WHERE clave='woo_run_estado'")->fetch_assoc();
+        $estRow = $db->query("SELECT data AS valor FROM woo_indice_cache WHERE clave='estado'")->fetch_assoc();
         echo json_encode(['ok' => true, 'modo' => $modo, 'ultimo' => $ultimo ?: null, 'estado' => $estRow ? json_decode($estRow['valor'], true) : null]);
         break;
 
