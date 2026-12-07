@@ -901,6 +901,15 @@ function woo_call($method, $path, $body = null, $query = null) {
         curl_setopt($ch, CURLOPT_CUSTOMREQUEST, $method);
         curl_setopt($ch, CURLOPT_USERPWD, WOO_CONSUMER_KEY . ':' . WOO_CONSUMER_SECRET);
         curl_setopt($ch, CURLOPT_HTTPHEADER, ['Content-Type: application/json; charset=utf-8']);
+        // Sin User-Agent propio, PHP/cURL no manda ninguno y el anti-bot del hosting de la tienda
+        // (SiteGround) lo trata como sospechoso. Identificarse claro ayuda a que no lo desafíe.
+        curl_setopt($ch, CURLOPT_USERAGENT, 'TravelBlue-Catalogo-Sync/1.0 (+https://bagsstore.com.ar/travelblue/)');
+        // Encabezado con el que SiteGround marca su desafío anti-bot (sg-captcha: challenge).
+        $sgCaptcha = '';
+        curl_setopt($ch, CURLOPT_HEADERFUNCTION, function ($c, $linea) use (&$sgCaptcha) {
+            if (stripos($linea, 'sg-captcha:') === 0) $sgCaptcha = trim(substr($linea, 11));
+            return strlen($linea);
+        });
         if ($body !== null) curl_setopt($ch, CURLOPT_POSTFIELDS, json_encode($body, JSON_UNESCAPED_UNICODE));
         curl_setopt($ch, CURLOPT_CONNECTTIMEOUT, 10);
         curl_setopt($ch, CURLOPT_TIMEOUT, 30);
@@ -911,12 +920,20 @@ function woo_call($method, $path, $body = null, $query = null) {
         curl_close($ch);
         woo_progreso_registrar($method, $path, microtime(true) - $t0, $httpCode, $err);
         // Cortes transitorios de la tienda (SSL reseteado, 502/503/504, 429): esperar y reintentar.
-        $transitorio = $err !== '' || in_array($httpCode, [429, 502, 503, 504, 520, 521, 522, 523, 524], true);
+        // También el 202 con desafío anti-bot (incidente 06/12/2026: la tienda respondía 202 con una
+        // página de ~240 bytes en vez del JSON, de forma intermitente; al rato volvía a andar).
+        $desafio = $httpCode === 202 || $sgCaptcha !== '';
+        $transitorio = $err !== '' || $desafio || in_array($httpCode, [429, 502, 503, 504, 520, 521, 522, 523, 524], true);
         if ($transitorio && $intento < $maxIntentos) { sleep($intento * 3); continue; }
         break;
     }
     if ($err) throw new Exception("WooCommerce $method $path falló: $err");
     $data = json_decode($resp, true);
+    if ($data === null && ($httpCode === 202 || $sgCaptcha !== '')) {
+        $frag = mb_substr(trim(preg_replace('/\s+/', ' ', strip_tags((string)$resp))), 0, 80);
+        throw new Exception("WooCommerce $method $path respondió $httpCode con un desafío anti-bot de la tienda en vez de JSON ("
+            . strlen((string)$resp) . " bytes" . ($sgCaptcha !== '' ? ", sg-captcha: $sgCaptcha" : '') . ($frag !== '' ? ", texto: $frag" : '') . ")");
+    }
     if ($httpCode >= 400) throw new Exception("WooCommerce $method $path error $httpCode: " . ($data['message'] ?? $resp));
     // Una respuesta 2xx que no es JSON (cuerpo vacío, HTML de caché, página de
     // mantenimiento) NO es un éxito. Incidente 28/11/2026: la web devolvía HTTP 200
