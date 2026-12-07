@@ -2931,7 +2931,9 @@ switch ($action) {
         $modoRow = $db->query("SELECT valor FROM config WHERE clave='woo_sync_mode'")->fetch_assoc();
         $modo = $modoRow ? $modoRow['valor'] : 'manual';
         $ultimo = $db->query("SELECT * FROM woo_sync_log ORDER BY created_at DESC LIMIT 1")->fetch_assoc();
-        echo json_encode(['ok' => true, 'modo' => $modo, 'ultimo' => $ultimo ?: null]);
+        // Progreso de la última corrida del cron (modo del índice, pedidos a la tienda, tiempos).
+        $estRow = $db->query("SELECT valor FROM config WHERE clave='woo_run_estado'")->fetch_assoc();
+        echo json_encode(['ok' => true, 'modo' => $modo, 'ultimo' => $ultimo ?: null, 'estado' => $estRow ? json_decode($estRow['valor'], true) : null]);
         break;
 
     case 'config_set':

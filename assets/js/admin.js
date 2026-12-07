@@ -4034,6 +4034,15 @@ async function loadWooSyncStatus() {
         var d = new Date(u.created_at.replace(" ", "T"));
         var fechaStr = d.toLocaleDateString("es-AR") + " " + d.getHours().toString().padStart(2, "0") + ":" + d.getMinutes().toString().padStart(2, "0");
         line.textContent = "Última sync: " + fechaStr + " — " + estado + " (" + u.actualizados + " act., " + u.nuevos + " nuevos)" + (u.mensaje ? " — " + u.mensaje : "");
+        // Detalle de la última corrida del cron: cómo se armó el índice y cuánto le pidió a la tienda.
+        var p = json.estado;
+        if (p && p.fase) {
+            var partes = [];
+            if (p.indice) partes.push("índice " + p.indice);
+            if (p.llamadas != null) partes.push(p.llamadas + " pedido(s) a la tienda" + (p.seg_tienda != null ? " en " + p.seg_tienda + " s" : ""));
+            if (p.errores) partes.push(p.errores + " con error");
+            line.textContent += " · Cron " + (p.inicio ? p.inicio.slice(11, 16) : "") + ": " + p.fase + (partes.length ? " (" + partes.join(", ") + ")" : "");
+        }
     } catch (e) {}
 }
 
