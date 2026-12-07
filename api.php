@@ -1074,37 +1074,138 @@ function woo_indexar_productos() {
     //    Pasa de ~94 pedidos pesados a la tienda por corrida a los pocos que cambiaron.
     global $db;
     $indice = [];
+    $hasta = '';
     $page = 1;
     while (true) {
         $lote = woo_call('GET', '/products', null, ['page' => $page, 'per_page' => 100, 'status' => 'any']);
         if (!$lote) break;
-        foreach ($lote as $p) {
-            if (!empty($p['sku'])) $indice[$p['sku']] = woo_producto_resumen($p);
-            $puedeTenerVariaciones = ($p['type'] ?? '') === 'variable' || ($p['status'] ?? '') !== 'publish';
-            if ($puedeTenerVariaciones) {
-                $mod = (string)($p['date_modified_gmt'] ?? '');
-                $resumenes = $mod !== '' ? woo_cache_var_leer($db, $p['id'], $mod) : null;
-                if ($resumenes === null) {
-                    $resumenes = [];
-                    $vpage = 1;
-                    while (true) {
-                        $variaciones = woo_call('GET', "/products/{$p['id']}/variations", null, ['page' => $vpage, 'per_page' => 100, 'status' => 'any']);
-                        if (!$variaciones) break;
-                        foreach ($variaciones as $v) {
-                            if (!empty($v['sku'])) $resumenes[$v['sku']] = woo_producto_resumen($v);
-                        }
-                        if (count($variaciones) < 100) break;
-                        $vpage++;
-                    }
-                    if ($mod !== '') woo_cache_var_guardar($db, $p['id'], $mod, $resumenes);
-                }
-                foreach ($resumenes as $sku => $r) $indice[$sku] = $r;
+        foreach ($lote as $p) woo_indexar_agregar($db, $p, $indice, $hasta);
+        if (count($lote) < 100) break;
+        $page++;
+    }
+    $GLOBALS['woo_indice_hasta'] = $hasta; // lo lee woo_indice_para_cron para guardar el punto de corte
+    return $indice;
+}
+
+// Agrega al índice un producto de la tienda (y sus variaciones, con caché) y va llevando la
+// fecha de modificación más reciente vista (hora de la tienda, en GMT): es el punto de corte
+// del índice incremental (woo_indice_para_cron).
+function woo_indexar_agregar($db, $p, &$indice, &$hasta) {
+    if (!empty($p['sku'])) $indice[$p['sku']] = woo_producto_resumen($p);
+    $mod = (string)($p['date_modified_gmt'] ?? '');
+    if ($mod > $hasta) $hasta = $mod;
+    $puedeTenerVariaciones = ($p['type'] ?? '') === 'variable' || ($p['status'] ?? '') !== 'publish';
+    if (!$puedeTenerVariaciones) return;
+    $resumenes = $mod !== '' ? woo_cache_var_leer($db, $p['id'], $mod) : null;
+    if ($resumenes === null) {
+        $resumenes = [];
+        $vpage = 1;
+        while (true) {
+            $variaciones = woo_call('GET', "/products/{$p['id']}/variations", null, ['page' => $vpage, 'per_page' => 100, 'status' => 'any']);
+            if (!$variaciones) break;
+            foreach ($variaciones as $v) {
+                if (!empty($v['sku'])) $resumenes[$v['sku']] = woo_producto_resumen($v);
             }
+            if (count($variaciones) < 100) break;
+            $vpage++;
+        }
+        if ($mod !== '') woo_cache_var_guardar($db, $p['id'], $mod, $resumenes);
+    }
+    foreach ($resumenes as $sku => $r) $indice[$sku] = $r;
+}
+
+// ---- Índice incremental (cron minorista) ----------------------------------------------------
+// En vez de bajar TODO el catálogo de la tienda en cada corrida (cada 15 min), el índice se
+// guarda en la base (woo_indice_cache) y en cada corrida se le piden a la tienda solo los
+// productos modificados desde el último punto de corte (modified_after). Una vez por hora
+// (WOO_INDICE_COMPLETO_MIN) se rehace completo: red de seguridad para lo que el modificado-desde
+// no ve (productos borrados, y variaciones editadas que no cambian la fecha del padre).
+define('WOO_INDICE_COMPLETO_MIN', 60);
+
+function woo_indice_cargar($db) {
+    try {
+        $r = $db->query("SELECT data, hasta, TIMESTAMPDIFF(MINUTE, completo, NOW()) AS edad FROM woo_indice_cache WHERE clave='productos'");
+        $row = $r ? $r->fetch_assoc() : null;
+        if (!$row) return null;
+        $d = json_decode($row['data'], true);
+        if (!is_array($d) || !isset($d['indice']) || !is_array($d['indice']) || !isset($d['categorias']) || !is_array($d['categorias'])) return null;
+        return ['indice' => $d['indice'], 'categorias' => $d['categorias'], 'hasta' => (string)$row['hasta'], 'edad' => $row['edad'] === null ? null : (int)$row['edad']];
+    } catch (Throwable $e) { return null; }
+}
+
+function woo_indice_guardar($db, $indice, $categorias, $hasta, $completo) {
+    try {
+        $json = json_encode(['indice' => $indice, 'categorias' => $categorias], JSON_UNESCAPED_UNICODE);
+        if ($json === false) return;
+        // solo el reindexado completo renueva la edad (columna completo)
+        $st = $db->prepare("INSERT INTO woo_indice_cache (clave, data, hasta, completo) VALUES ('productos', ?, ?, NOW())
+            ON DUPLICATE KEY UPDATE data=VALUES(data), hasta=VALUES(hasta), completo=" . ($completo ? 'NOW()' : 'completo'));
+        $st->bind_param('ss', $json, $hasta);
+        $st->execute();
+    } catch (Throwable $e) { }
+}
+
+// Saca del índice un producto y todas sus variaciones (se vuelven a agregar con lo nuevo).
+function woo_indice_quitar(&$indice, $id) {
+    $id = (int)$id;
+    foreach ($indice as $sku => $r) {
+        if ((int)($r['id'] ?? 0) === $id || (int)($r['parent_id'] ?? 0) === $id) unset($indice[$sku]);
+    }
+}
+
+// Después de aplicar cambios a la tienda, refleja esos mismos valores en el índice guardado.
+// Sin esto, una variación cambiada (que puede no mover la fecha de su padre) seguiría figurando
+// con el valor viejo y la sync volvería a mandar el mismo cambio en cada corrida hasta el
+// reindexado completo. $aplicados: lista de ['id' => id de WooCommerce, 'cambios' => cambios de woo_diff_item].
+function woo_indice_parchar($db, $aplicados) {
+    if (!$aplicados) return;
+    try {
+        $c = woo_indice_cargar($db);
+        if (!$c) return;
+        $indice = $c['indice'];
+        $mapa = ['meta_ean' => 'ean_meta']; // el resto de los campos se llaman igual en el resumen
+        foreach ($aplicados as $a) {
+            foreach ($indice as $sku => $r) {
+                if ((int)($r['id'] ?? 0) !== (int)$a['id']) continue;
+                foreach ($a['cambios'] as $campo => $vals) $indice[$sku][$mapa[$campo] ?? $campo] = $vals['despues'];
+            }
+        }
+        woo_indice_guardar($db, $indice, $c['categorias'], $c['hasta'], false);
+    } catch (Throwable $e) { }
+}
+
+// Devuelve [indice, categorias] para el cron. $forzarCompleto = rehacer todo ahora.
+function woo_indice_para_cron($db, $forzarCompleto = false) {
+    $c = woo_indice_cargar($db);
+    $completo = $forzarCompleto || !$c || $c['edad'] === null || $c['edad'] >= WOO_INDICE_COMPLETO_MIN || $c['hasta'] === '';
+    if ($completo) {
+        $categorias = woo_list_categories();
+        $indice = woo_indexar_productos();
+        $hasta = (string)($GLOBALS['woo_indice_hasta'] ?? '');
+        woo_indice_guardar($db, $indice, $categorias, $hasta, true);
+        $GLOBALS['woo_estado']['indice'] = 'completo (' . count($indice) . ' códigos)';
+        return [$indice, $categorias];
+    }
+    $indice = $c['indice'];
+    $hasta = $c['hasta'];
+    // 2 min de margen hacia atrás: por si el reloj o el redondeo de la tienda dejan algo en el borde.
+    $desde = gmdate('Y-m-d\TH:i:s', strtotime($hasta . ' UTC') - 120);
+    $recibidos = 0;
+    $page = 1;
+    while (true) {
+        $lote = woo_call('GET', '/products', null, ['page' => $page, 'per_page' => 100, 'status' => 'any', 'modified_after' => $desde, 'dates_are_gmt' => 'true']);
+        if (!$lote) break;
+        foreach ($lote as $p) {
+            woo_indice_quitar($indice, $p['id']);
+            woo_indexar_agregar($db, $p, $indice, $hasta);
+            $recibidos++;
         }
         if (count($lote) < 100) break;
         $page++;
     }
-    return $indice;
+    woo_indice_guardar($db, $indice, $c['categorias'], $hasta, false);
+    $GLOBALS['woo_estado']['indice'] = 'incremental (' . $recibidos . ' modificados de ' . count($indice) . ' códigos)';
+    return [$indice, $c['categorias']];
 }
 
 // Caché de variaciones por producto padre (ver woo_indexar_productos). Nunca rompe la sync:
@@ -1183,6 +1284,7 @@ function woo_list_categories() {
         $lote = woo_call('GET', '/products/categories', null, ['page' => $page, 'per_page' => 100]);
         if (!$lote) break;
         $categorias = array_merge($categorias, $lote);
+        if (count($lote) < 100) break; // última página: no hace falta pedir una vacía
         $page++;
     }
     return $categorias;
@@ -1423,10 +1525,16 @@ function woo_calcular_diff($items, $indiceWoo, $categoriasWoo) {
 // para el catálogo real de hoy) en vez de consultar articulo por articulo
 // (~160 llamadas, como se hacía antes de la optimización del 07/09/2026)
 // y despues compara todo en memoria, sin mas llamadas de red.
-function woo_sync_diff($ctx) {
+function woo_sync_diff($ctx, $incremental = false) {
     $items = woo_fetch_travelblue($ctx);
-    $categoriasWoo = woo_list_categories();
-    $indiceWoo = woo_indexar_productos();
+    if ($incremental) {
+        // Cron: índice guardado + solo lo modificado en la tienda (ver woo_indice_para_cron).
+        global $db;
+        list($indiceWoo, $categoriasWoo) = woo_indice_para_cron($db, !empty($_GET['completo']));
+    } else {
+        $categoriasWoo = woo_list_categories();
+        $indiceWoo = woo_indexar_productos();
+    }
     return woo_calcular_diff($items, $indiceWoo, $categoriasWoo);
 }
 
@@ -1436,7 +1544,7 @@ function woo_sync_diff($ctx) {
 // hace falta una aprobación aparte. Por eso solo hay 2 modos (manual/automático,
 // confirmado con Mauricio 07/09/2026), no 3.
 function woo_sync_aplicar($db, $diff, $modo, $runId, $ctx) {
-    $actualizados = 0; $nuevosCreados = 0; $errores = []; $altas = [];
+    $actualizados = 0; $nuevosCreados = 0; $errores = []; $altas = []; $aplicados = [];
 
     foreach ($diff['actualiza'] as $it) {
         $payload = [];
@@ -1457,12 +1565,15 @@ function woo_sync_aplicar($db, $diff, $modo, $runId, $ctx) {
                 woo_update_product($it['id'], $payload);
             }
             $actualizados++;
+            $aplicados[] = ['id' => $it['id'], 'cambios' => $it['cambios']];
             woo_cache_var_borrar($db, $it['parent_id'] ?: $it['id']); // lo que acabamos de cambiar ya no es el de la caché
             sync_registrar_cambio($db, $runId, 'minorista', $it['codigo'], $it['nombre'] ?? '', 'actualizado', sync_detalle_woo($it['cambios']));
         } catch (Exception $e) {
             $errores[] = ['codigo' => $it['codigo'], 'motivo' => $e->getMessage()];
         }
     }
+
+    woo_indice_parchar($db, $aplicados); // el índice guardado del cron refleja lo que se acaba de cambiar
 
     foreach ($diff['nuevos'] as $it) {
         $idCategoria = $it['id_categoria'];
@@ -1734,6 +1845,14 @@ function setupDB($db) {
         mod_gmt VARCHAR(32) NOT NULL,
         data MEDIUMTEXT NOT NULL,
         vence DATETIME NOT NULL
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4");
+
+    // Índice de la tienda guardado para el cron minorista incremental (ver woo_indice_para_cron).
+    $db->query("CREATE TABLE IF NOT EXISTS woo_indice_cache (
+        clave VARCHAR(20) NOT NULL PRIMARY KEY,
+        data LONGTEXT NOT NULL,
+        hasta VARCHAR(32) NOT NULL DEFAULT '',
+        completo DATETIME NOT NULL
     ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4");
 }
 
@@ -2759,7 +2878,7 @@ switch ($action) {
         try {
             $GLOBALS['woo_estado']['fase'] = 'leyendo Odoo y la tienda';
             $ctx = sync_contexto($db, 'renovar');
-            $diff = woo_sync_diff($ctx);
+            $diff = woo_sync_diff($ctx, true);
             $GLOBALS['woo_estado']['fase'] = 'aplicando cambios (' . count($diff['actualiza']) . ' a actualizar, ' . count($diff['nuevos']) . ' nuevos)';
             woo_progreso_guardar($GLOBALS['woo_estado']);
             $runId = 'woosync_' . date('Ymd_His') . '_' . substr(uniqid(), -4);
