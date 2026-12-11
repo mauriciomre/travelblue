@@ -212,7 +212,7 @@ function sync_detalle_mayorista($ant, $it) {
     if (abs(floatval($ant['pvp']) - floatval($it['pvp'])) >= 0.05) $p[] = 'PVP ' . sync_fmt_num($ant['pvp']) . ' → ' . sync_fmt_num($it['pvp']);
     if (($ant['estado'] ?? '') !== $it['estado']) $p[] = 'estado ' . ($ant['estado'] ?? '') . ' → ' . $it['estado'];
     if (trim($ant['descripcion'] ?? '') !== $it['descripcion']) $p[] = 'título: «' . mb_substr($ant['descripcion'] ?? '', 0, 60) . '» → «' . mb_substr($it['descripcion'], 0, 60) . '»';
-    if (trim($ant['categoria'] ?? '') !== $it['categoria']) $p[] = 'categoría ' . ($ant['categoria'] ?? '') . ' → ' . $it['categoria'];
+    // (sin categoría: la sync ya no la modifica en productos existentes)
     return implode(' · ', $p);
 }
 
@@ -733,13 +733,17 @@ function manager_sync_diff($db, $ctx) {
                 $chk->execute();
                 $existing = $chk->get_result()->fetch_assoc();
                 if ($existing) {
+                    // La categoría se toma de Odoo SOLO al crear el producto (decidido el 11/12/2026): en uno
+                    // ya existente es del catálogo, la cambia quien lo administra desde el panel y la sync no
+                    // la pisa. Antes cada corrida revertía las categorías movidas a mano (ej. 3068 y 3065).
+                    // Se muestra la categoría actual para que la vista previa no marque un cambio que no se aplica.
+                    $it['categoria'] = trim($existing['categoria']);
                     // Diferencias de menos de 5 centavos son redondeo entre sistemas (el catálogo muestra el precio
                     // sin decimales): no cuentan como cambio de precio.
                     $cambia = abs(floatval($existing['precio_mayorista']) - floatval($it['precio_mayorista'])) >= 0.05
                         || abs(floatval($existing['pvp']) - floatval($it['pvp'])) >= 0.05
                         || $existing['estado'] !== $it['estado']
-                        || trim($existing['descripcion']) !== $it['descripcion']
-                        || trim($existing['categoria']) !== $it['categoria'];
+                        || trim($existing['descripcion']) !== $it['descripcion'];
                     if ($cambia) {
                         $actualiza[] = array_merge($it, [
                             'id' => $existing['id'],
@@ -790,8 +794,9 @@ function manager_sync_aplicar($db, $diff, $modo, $runId, $ctx) {
             $snap->bind_param('sss', $runId, $it['codigo'], $prevJson);
             $snap->execute();
         }
-        $stmt = $db->prepare("UPDATE productos SET descripcion=?,categoria=?,precio_mayorista=?,pvp=?,estado=? WHERE id=?");
-        $stmt->bind_param('ssddsi', $it['descripcion'], $it['categoria'], $it['precio_mayorista'], $it['pvp'], $it['estado'], $it['id']);
+        // Sin categoría a propósito: en productos existentes la sync no la toca (ver manager_sync_diff).
+        $stmt = $db->prepare("UPDATE productos SET descripcion=?,precio_mayorista=?,pvp=?,estado=? WHERE id=?");
+        $stmt->bind_param('sddsi', $it['descripcion'], $it['precio_mayorista'], $it['pvp'], $it['estado'], $it['id']);
         if ($stmt->execute()) {
             $actualizados++;
             sync_registrar_cambio($db, $runId, 'mayorista', $it['codigo'], $it['descripcion'], 'actualizado', $prev ? sync_detalle_mayorista($prev, $it) : '');
